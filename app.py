@@ -1,0 +1,943 @@
+"""Kadr - lokalny edytor pionowych klipow (TikTok / Shorts / Reels).
+
+Serwer HTTP na 127.0.0.1 + panel.html. Pobiera film z linku (yt-dlp), przycina, uklada kadr 9:16,
+rozpoznaje mowe (faster-whisper), dodaje napisy, tytul, nakladke PNG i muzyke, eksportuje przez ffmpeg.
+"""
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from shutil import which
+
+BASE = Path(__file__).resolve().parent
+DATA = BASE / "data"
+SRC, ASSETS, TMP, OUT = DATA / "src", DATA / "assets", DATA / "tmp", BASE / "out"
+HOST, PORT = "127.0.0.1", 8770
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+W, H = 1080, 1920
+
+CAP_STYLES = {
+    "clean": {"name": "Czysty", "font": "Poppins ExtraBold", "size": 74, "upper": False, "color": "#FFFFFF",
+              "outline": "#000000", "ow": 7, "shadow": 0, "box": False, "hi": "", "pop": False, "words": 4},
+    "hook": {"name": "Mocny", "font": "Anton", "size": 96, "upper": True, "color": "#FFFFFF",
+             "outline": "#000000", "ow": 9, "shadow": 3, "box": False, "hi": "#FFE600", "pop": False, "words": 3},
+    "pop": {"name": "Słowo po słowie", "font": "Poppins ExtraBold", "size": 112, "upper": True, "color": "#FFFFFF",
+            "outline": "#000000", "ow": 9, "shadow": 0, "box": False, "hi": "", "pop": True, "words": 1},
+    "box": {"name": "Na tle", "font": "Poppins SemiBold", "size": 60, "upper": False, "color": "#FFFFFF",
+            "outline": "#000000", "ow": 16, "shadow": 0, "box": True, "hi": "", "pop": False, "words": 5},
+    "comic": {"name": "Komiks", "font": "Bangers", "size": 104, "upper": True, "color": "#FFFFFF",
+              "outline": "#000000", "ow": 8, "shadow": 4, "box": False, "hi": "#39FF88", "pop": False, "words": 3},
+    "thin": {"name": "Delikatny", "font": "Bebas Neue", "size": 88, "upper": True, "color": "#FFFFFF",
+             "outline": "#000000", "ow": 4, "shadow": 2, "box": False, "hi": "", "pop": False, "words": 4},
+}
+TITLE_STYLES = {
+    "bold": {"name": "Mocny", "font": "Anton", "size": 92, "upper": True, "color": "#FFFFFF",
+             "outline": "#000000", "ow": 9, "shadow": 3, "box": False},
+    "white": {"name": "Biała plakietka", "font": "Poppins ExtraBold", "size": 62, "upper": False, "color": "#111111",
+              "outline": "#FFFFFF", "ow": 18, "shadow": 0, "box": True},
+    "black": {"name": "Czarna plakietka", "font": "Poppins ExtraBold", "size": 62, "upper": False, "color": "#FFFFFF",
+              "outline": "#000000", "ow": 18, "shadow": 0, "box": True},
+    "yellow": {"name": "Żółty", "font": "Anton", "size": 92, "upper": True, "color": "#FFE600",
+               "outline": "#000000", "ow": 9, "shadow": 3, "box": False},
+    "clean": {"name": "Czysty", "font": "Poppins ExtraBold", "size": 70, "upper": False, "color": "#FFFFFF",
+              "outline": "#000000", "ow": 7, "shadow": 0, "box": False},
+}
+EDITABLE = ("name", "in", "out", "layout", "title", "caps", "segs", "overlay", "music", "src_vol", "fade", "lang")
+TEMPLATE_KEYS = ("layout", "title", "caps", "overlay", "music", "src_vol", "fade")
+
+
+def run(cmd, timeout=None, cwd=None):
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, cwd=str(cwd) if cwd else None, creationflags=NO_WINDOW)
+
+
+def even(x):
+    return max(2, int(math.ceil(x / 2.0)) * 2)
+
+
+def clamp(v, a, b):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return a
+    return max(a, min(b, v))
+
+
+def new_project():
+    return {
+        "id": uuid.uuid4().hex[:10], "name": "Nowy projekt", "url": "", "src": "", "dur": 0, "w": 0, "h": 0,
+        "audio": True, "in": 0, "out": 30, "srv": 0, "created": time.time(), "lang": "auto",
+        "layout": {"mode": "blur", "zoom": 1.0, "x": 0.5, "y": 0.5, "ratio": 0.38,
+                   "cam": {"x": 0.0, "y": 0.0, "w": 0.28, "h": 0.3}},
+        "title": {"text": "", "style": "bold", "size": 92, "y": 0.14, "secs": 0, "upper": True, "color": "#FFFFFF"},
+        "caps": {"on": True, "style": "hook", "size": 96, "y": 0.72, "upper": True, "words": 3,
+                 "color": "#FFFFFF", "hi": "#FFE600", "punct": False},
+        "segs": [], "tr": None,
+        "overlay": {"file": "", "on": True, "x": 0.0, "y": 0.0, "w": 1.0},
+        "music": {"file": "", "name": "", "vol": 0.25, "on": True},
+        "src_vol": 1.0, "fade": False, "outputs": [],
+    }
+
+
+# ---------------------------------------------------------------- napisy (ASS)
+
+def ass_color(hx, alpha=0):
+    hx = (hx or "#FFFFFF").lstrip("#")
+    if len(hx) != 6:
+        hx = "FFFFFF"
+    return "&H%02X%s%s%s" % (alpha, hx[4:6].upper(), hx[2:4].upper(), hx[0:2].upper())
+
+
+def ass_time(t):
+    t = max(0.0, t)
+    cs = int(round(t * 100))
+    return "%d:%02d:%02d.%02d" % (cs // 360000, cs // 6000 % 60, cs // 100 % 60, cs % 100)
+
+
+def ass_esc(t):
+    return t.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\n", "\\N")
+
+
+def cap_groups(words, n):
+    out, cur = [], []
+    for w in words:
+        if cur and (len(cur) >= n or w["s"] - cur[-1]["e"] > 0.7 or re.search(r"[.!?…]$", cur[-1]["t"])):
+            out.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def cap_text(t, c):
+    if not c.get("punct"):
+        t = re.sub(r"[.,;:…]+$", "", t)
+    return t.upper() if c.get("upper") else t
+
+
+def style_line(name, st, size, color):
+    box = st.get("box")
+    return "Style: %s,%s,%d,%s,&H000000FF,%s,&H96000000,0,0,0,0,100,100,0,0,%d,%d,%d,5,70,70,0,1" % (
+        name, st["font"], size, ass_color(color), ass_color(st["outline"]),
+        3 if box else 1, st["ow"], 0 if box else st.get("shadow", 0))
+
+
+def build_ass(p, shift=0.0):
+    a, b = p["in"], p["out"]
+    D = b - a
+    c, t = p["caps"], p["title"]
+    cs = CAP_STYLES.get(c.get("style"), CAP_STYLES["clean"])
+    ts = TITLE_STYLES.get(t.get("style"), TITLE_STYLES["bold"])
+    L = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: %d" % W, "PlayResY: %d" % H, "WrapStyle: 0",
+         "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
+         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+         "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+         "MarginR, MarginV, Encoding",
+         style_line("Cap", cs, int(clamp(c.get("size"), 20, 220)), c.get("color") or cs["color"]),
+         style_line("Title", ts, int(clamp(t.get("size"), 20, 220)), t.get("color") or ts["color"]),
+         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+
+    def ev(s, e, style, text):
+        s, e = s - shift, e - shift
+        if e > 0 and e > s:
+            L.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s" % (ass_time(s), ass_time(e), style, text))
+
+    txt = (t.get("text") or "").strip()
+    if txt:
+        secs = clamp(t.get("secs"), 0, 600)
+        end = D if secs <= 0 else min(D, secs)
+        txt = txt.upper() if t.get("upper") else txt
+        fad = "" if secs <= 0 else "\\fad(0,200)"
+        ev(0, end, "Title", "{\\an5\\pos(%d,%d)%s}%s" % (W // 2, int(clamp(t.get("y"), 0, 1) * H), fad, ass_esc(txt)))
+
+    if c.get("on"):
+        words = []
+        for sg in p.get("segs") or []:
+            for w in sg.get("words") or []:
+                if w["e"] > a and w["s"] < b and (w.get("t") or "").strip():
+                    words.append({"s": max(0.0, w["s"] - a), "e": min(D, w["e"] - a), "t": w["t"].strip()})
+        words.sort(key=lambda w: w["s"])
+        groups = cap_groups(words, int(clamp(c.get("words"), 1, 8)))
+        pos = "\\an5\\pos(%d,%d)" % (W // 2, int(clamp(c.get("y"), 0, 1) * H))
+        base = ass_color(c.get("color") or cs["color"])
+        hi = c.get("hi") or ""
+        for gi, g in enumerate(groups):
+            g_end = min(g[-1]["e"] + 0.35, D)
+            if gi + 1 < len(groups):
+                g_end = min(g_end, groups[gi + 1][0]["s"])
+            g_end = max(g_end, g[0]["s"] + 0.12)
+            pop = "\\fscx82\\fscy82\\t(0,90,\\fscx100\\fscy100)" if cs.get("pop") else ""
+            toks = [ass_esc(cap_text(w["t"], c)) for w in g]
+            if hi and len(g) > 1:
+                for i, w in enumerate(g):
+                    s = g[0]["s"] if i == 0 else w["s"]
+                    e = g_end if i == len(g) - 1 else g[i + 1]["s"]
+                    parts = ["{\\c%s&}%s{\\c%s&}" % (ass_color(hi), tk, base) if j == i else tk
+                             for j, tk in enumerate(toks)]
+                    ev(s, e, "Cap", "{%s%s}%s" % (pos, pop if i == 0 else "", " ".join(parts)))
+            else:
+                col = "\\c%s&" % ass_color(hi) if hi else ""
+                ev(g[0]["s"], g_end, "Cap", "{%s%s%s}%s" % (pos, col, pop, " ".join(toks)))
+    return "\n".join(L) + "\n"
+
+
+# ---------------------------------------------------------------- ffmpeg
+
+def probe(path):
+    r = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)], timeout=60)
+    j = json.loads(r.stdout or "{}")
+    v = next((s for s in j.get("streams", []) if s.get("codec_type") == "video"), None)
+    if not v:
+        raise RuntimeError("Plik nie zawiera obrazu wideo")
+    w, h = int(v["width"]), int(v["height"])
+    rot = str((v.get("tags") or {}).get("rotate") or "")
+    for sd in v.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = str(abs(int(sd["rotation"])))
+    if rot in ("90", "270"):
+        w, h = h, w
+    return {"dur": float(j.get("format", {}).get("duration") or v.get("duration") or 0), "w": w, "h": h,
+            "audio": any(s.get("codec_type") == "audio" for s in j.get("streams", [])),
+            "vcodec": v.get("codec_name", "")}
+
+
+def layout_filter(p):
+    """Zwraca lancuch filtrow [0:v] -> [base] dla wybranego ukladu kadru."""
+    lay = p["layout"]
+    w, h = p["w"], p["h"]
+    z = clamp(lay.get("zoom"), 1, 3)
+    cx, cy = clamp(lay.get("x"), 0, 1), clamp(lay.get("y"), 0, 1)
+    mode = lay.get("mode")
+    if mode == "crop":
+        s = max(W / w, H / h) * z
+        sw, sh = even(s * w), even(s * h)
+        return "[0:v]scale=%d:%d,crop=%d:%d:%d:%d[base]" % (sw, sh, W, H, int((sw - W) * cx), int((sh - H) * cy))
+    if mode == "split":
+        cam = lay.get("cam") or {}
+        cw = even(clamp(cam.get("w"), 0.05, 1) * w)
+        ch = even(clamp(cam.get("h"), 0.05, 1) * h)
+        cw, ch = min(cw, w // 2 * 2), min(ch, h // 2 * 2)
+        px = int(min(clamp(cam.get("x"), 0, 1) * w, w - cw))
+        py = int(min(clamp(cam.get("y"), 0, 1) * h, h - ch))
+        th = even(H * clamp(lay.get("ratio"), 0.2, 0.6))
+        bh = H - th
+        s1 = max(W / cw, th / ch)
+        a1, b1 = even(s1 * cw), even(s1 * ch)
+        s2 = max(W / w, bh / h) * z
+        a2, b2 = even(s2 * w), even(s2 * h)
+        return ("[0:v]split[c0][g0];"
+                "[c0]crop=%d:%d:%d:%d,scale=%d:%d,crop=%d:%d[top];"
+                "[g0]scale=%d:%d,crop=%d:%d:%d:%d[bot];[top][bot]vstack[base]" % (
+                    cw, ch, px, py, a1, b1, W, th, a2, b2, W, bh, int((a2 - W) * cx), int((b2 - bh) * cy)))
+    # blur: caly obraz na rozmytym tle
+    sb = max(270 / w, 480 / h)
+    fw = even(W * z)
+    fh = even(fw * h / w)
+    vis = min(fh, H)
+    return ("[0:v]split[b0][f0];"
+            "[b0]scale=%d:%d,crop=270:480,boxblur=10:3,eq=brightness=-0.12,scale=%d:%d[bg];"
+            "[f0]scale=%d:%d,crop=%d:%d:%d:%d[fg];[bg][fg]overlay=0:%d[base]" % (
+                even(sb * w), even(sb * h), W, H, fw, fh, W, vis, int((fw - W) * cx), int((fh - vis) / 2),
+                int((H - vis) * cy)))
+
+
+def build_cmd(p, out, frame_at=None):
+    """Polecenie ffmpeg dla calego klipu albo (frame_at) dla jednej klatki podgladu."""
+    a = float(p["in"])
+    D = max(0.2, float(p["out"]) - a)
+    ass = TMP / (p["id"] + ("_f" if frame_at is not None else "") + ".ass")
+    TMP.mkdir(parents=True, exist_ok=True)
+    ass.write_text(build_ass(p, frame_at or 0.0), "utf-8")
+    rel = lambda q: os.path.relpath(q, BASE).replace("\\", "/")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    start = a + (frame_at or 0)
+    cmd += ["-ss", "%.3f" % start, "-t", "%.3f" % (0.2 if frame_at is not None else D), "-i", p["src"]]
+    fc = [layout_filter(p)]
+    last, n = "base", 1
+    ov = p.get("overlay") or {}
+    if ov.get("file") and ov.get("on") and (ASSETS / ov["file"]).is_file():
+        cmd += ["-loop", "1", "-i", str(ASSETS / ov["file"])]
+        fc.append("[%d:v]scale=%d:-1[ovs];[%s][ovs]overlay=%d:%d:shortest=1[v1]" % (
+            n, even(clamp(ov.get("w"), 0.02, 2) * W), last, int(clamp(ov.get("x"), -1, 1) * W),
+            int(clamp(ov.get("y"), -1, 1) * H)))
+        last, n = "v1", n + 1
+    tail = "subtitles=%s:fontsdir=%s,fps=30,format=yuv420p,setsar=1" % (rel(ass), rel(BASE / "fonts"))
+    if frame_at is not None:
+        fc.append("[%s]%s[v]" % (last, tail))
+        return cmd + ["-filter_complex", ";".join(fc), "-map", "[v]", "-frames:v", "1", "-q:v", "3", str(out)]
+    if p.get("fade") and D > 1.2:
+        tail += ",fade=t=in:st=0:d=0.3,fade=t=out:st=%.2f:d=0.3" % (D - 0.3)
+    fc.append("[%s]%s[v]" % (last, tail))
+    mu = p.get("music") or {}
+    has_music = bool(mu.get("file") and mu.get("on") and (ASSETS / mu["file"]).is_file())
+    src_vol = clamp(p.get("src_vol"), 0, 2)
+    src_audio = p.get("audio") and src_vol > 0
+    if has_music:
+        cmd += ["-stream_loop", "-1", "-i", str(ASSETS / mu["file"])]
+        mi, n = n, n + 1
+    af = ""
+    if src_audio and has_music:
+        fc.append("[0:a]volume=%.2f[a0];[%d:a]volume=%.2f[a1];[a0][a1]amix=inputs=2:duration=first:normalize=0"
+                  % (src_vol, mi, clamp(mu.get("vol"), 0, 2)))
+    elif src_audio:
+        fc.append("[0:a]volume=%.2f" % src_vol)
+    elif has_music:
+        fc.append("[%d:a]volume=%.2f" % (mi, clamp(mu.get("vol"), 0, 2)))
+    else:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+        fc.append("[%d:a]anull" % n)
+    if p.get("fade") and D > 1.2:
+        af = ",afade=t=in:st=0:d=0.3,afade=t=out:st=%.2f:d=0.3" % (D - 0.3)
+    fc[-1] += ",aresample=44100%s[a]" % af
+    return cmd + ["-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]", "-t", "%.3f" % D,
+                  "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-profile:v", "high", "-c:a", "aac",
+                  "-b:a", "192k", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(out)]
+
+
+# ---------------------------------------------------------------- aplikacja
+
+class App:
+    def __init__(self):
+        for d in (DATA, SRC, ASSETS, TMP, OUT):
+            d.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.file = DATA / "state.json"
+        self.projects, self.templates, self.settings = [], [], {"model": "small", "out_dir": "", "last": ""}
+        self.jobs, self.procs = {}, {}
+        self.version, self.whisper = "", None
+        self.load()
+
+    def load(self):
+        try:
+            j = json.loads(self.file.read_text("utf-8"))
+        except Exception:
+            return
+        self.templates = j.get("templates") or []
+        self.settings.update(j.get("settings") or {})
+        for raw in j.get("projects") or []:
+            p = new_project()
+            for k, v in raw.items():
+                if isinstance(p.get(k), dict) and isinstance(v, dict):
+                    p[k].update(v)
+                else:
+                    p[k] = v
+            self.projects.append(p)
+
+    def save(self):
+        with self.lock:
+            tmp = self.file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"projects": self.projects, "templates": self.templates,
+                                       "settings": self.settings}, ensure_ascii=False), "utf-8")
+            os.replace(tmp, self.file)
+
+    def get(self, pid):
+        return next((p for p in self.projects if p["id"] == pid), None)
+
+    def out_dir(self):
+        d = Path(self.settings.get("out_dir") or OUT)
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+        except Exception:
+            return OUT
+
+    def state(self):
+        with self.lock:
+            return {"projects": self.projects, "templates": [{"name": t["name"]} for t in self.templates],
+                    "settings": dict(self.settings, out_path=str(self.out_dir())), "jobs": self.jobs,
+                    "version": self.version, "cap_styles": CAP_STYLES, "title_styles": TITLE_STYLES,
+                    "deps": {"ffmpeg": bool(which("ffmpeg") and which("ffprobe"))}}
+
+    # --- zadania w tle
+    def job(self, pid, kind, fn):
+        with self.lock:
+            cur = self.jobs.get(pid)
+            if cur and not cur.get("error") and not cur.get("done"):
+                return {"error": "Ten projekt ma już zadanie w toku"}
+            self.jobs[pid] = {"kind": kind, "pct": 0, "msg": ""}
+
+        def work():
+            try:
+                res = fn(lambda pct, msg="": self.progress(pid, pct, msg))
+                with self.lock:
+                    self.jobs[pid] = {"kind": kind, "done": True, "msg": res or "", "at": time.time()}
+                    p = self.get(pid)
+                    if p:
+                        p["srv"] += 1
+            except Exception as e:
+                with self.lock:
+                    stopped = self.jobs.get(pid, {}).get("stop")
+                    self.jobs[pid] = {"kind": kind, "error": "Przerwano" if stopped else str(e)[-400:]}
+            self.procs.pop(pid, None)
+            self.save()
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True}
+
+    def progress(self, pid, pct, msg=""):
+        with self.lock:
+            j = self.jobs.get(pid)
+            if j is None or j.get("stop"):
+                raise RuntimeError("Przerwano")
+            j["pct"], j["msg"] = round(pct, 1), msg
+
+    def cancel(self, pid):
+        with self.lock:
+            j = self.jobs.get(pid)
+            if j and not j.get("done") and not j.get("error"):
+                j["stop"] = True
+        pr = self.procs.get(pid)
+        if pr:
+            try:
+                pr.kill()
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def attach(self, p, path, name=None):
+        info = probe(path)
+        with self.lock:
+            p.update(src=str(path), dur=info["dur"], w=info["w"], h=info["h"], audio=info["audio"])
+            if name:
+                p["name"] = name[:120]
+            p["in"], p["out"] = 0.0, round(min(30.0, info["dur"]), 2)
+
+    def download(self, p, prog):
+        try:
+            import yt_dlp
+        except Exception:
+            raise RuntimeError("Brak yt-dlp. Uruchom start.bat, żeby doinstalować zależności.")
+
+        def hook(d):
+            if d.get("status") == "downloading":
+                tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                prog(100.0 * d.get("downloaded_bytes", 0) / tot if tot else 0, "Pobieranie")
+            elif d.get("status") == "finished":
+                prog(99, "Łączenie obrazu z dźwiękiem")
+        opts = {"format": "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/b[vcodec^=avc1][height<=1080]/bv*[height<=1080]+ba/b",
+                "merge_output_format": "mp4", "outtmpl": str(SRC / (p["id"] + ".%(ext)s")), "progress_hooks": [hook],
+                "noplaylist": True, "quiet": True, "no_warnings": True, "noprogress": True}
+        prog(0, "Łączenie z serwisem")
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(p["url"], download=True)
+        f = SRC / (p["id"] + ".mp4")
+        if not f.is_file():
+            got = sorted(SRC.glob(p["id"] + ".*"))
+            if not got:
+                raise RuntimeError("Pobieranie nie zwróciło pliku")
+            f = got[0]
+        self.attach(p, f, info.get("title") or "Film")
+        return "Pobrano"
+
+    def import_file(self, p, raw, name, prog):
+        prog(5, "Sprawdzam plik")
+        info = probe(raw)
+        f = SRC / (p["id"] + ".mp4")
+        if raw.suffix.lower() == ".mp4" and info["vcodec"] == "h264":
+            os.replace(raw, f)
+        else:
+            prog(10, "Przygotowuję plik do podglądu")
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw), "-c:v", "libx264", "-preset",
+                   "veryfast", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                   "-progress", "pipe:1", "-nostats", str(f)]
+            self.ffmpeg(p["id"], cmd, info["dur"], prog, "Przygotowuję plik do podglądu")
+            raw.unlink(missing_ok=True)
+        self.attach(p, f, Path(name).stem)
+        return "Wczytano"
+
+    def ffmpeg(self, pid, cmd, dur, prog, msg):
+        pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                              errors="replace", cwd=str(BASE), creationflags=NO_WINDOW)
+        self.procs[pid] = pr
+        err = []
+        threading.Thread(target=lambda: err.append(pr.stderr.read()), daemon=True).start()
+        for line in pr.stdout:
+            if line.startswith("out_time_ms=") or line.startswith("out_time_us="):
+                try:
+                    prog(min(99.0, 100.0 * int(line.split("=")[1]) / 1e6 / max(dur, 0.1)), msg)
+                except ValueError:
+                    pass
+                except RuntimeError:
+                    pr.kill()
+                    raise
+        if pr.wait():
+            time.sleep(0.1)
+            raise RuntimeError("ffmpeg: " + ("".join(err).strip()[-300:] or "błąd"))
+
+    def transcribe(self, p, prog):
+        try:
+            from faster_whisper import WhisperModel
+        except Exception:
+            raise RuntimeError("Brak faster-whisper. Uruchom start.bat, żeby doinstalować zależności.")
+        a, b = float(p["in"]), float(p["out"])
+        if not p.get("audio"):
+            raise RuntimeError("Ten film nie ma dźwięku")
+        wav = TMP / (p["id"] + ".wav")
+        prog(3, "Wycinam dźwięk")
+        r = run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", "%.3f" % a, "-t", "%.3f" % (b - a),
+                 "-i", p["src"], "-vn", "-ac", "1", "-ar", "16000", str(wav)], timeout=600)
+        if r.returncode:
+            raise RuntimeError("Nie udało się wyciąć dźwięku: " + r.stderr.strip()[-200:])
+        size = self.settings.get("model") or "small"
+        if not self.whisper or self.whisper[0] != size:
+            prog(8, "Wczytuję model mowy (pierwszy raz pobiera się z internetu)")
+            self.whisper = (size, WhisperModel(size, device="cpu", compute_type="int8"))
+        lang = p.get("lang") if p.get("lang") not in (None, "", "auto") else None
+        it, _ = self.whisper[1].transcribe(str(wav), language=lang, word_timestamps=True, vad_filter=True)
+        segs = []
+        for sg in it:
+            prog(min(98, 10 + 88 * sg.end / max(b - a, 0.1)), "Rozpoznaję mowę")
+            ws = [{"s": round(a + w.start, 2), "e": round(a + w.end, 2), "t": w.word.strip()}
+                  for w in (sg.words or []) if w.word.strip()]
+            if ws:
+                segs.append({"s": ws[0]["s"], "e": ws[-1]["e"], "words": ws})
+        wav.unlink(missing_ok=True)
+        with self.lock:
+            p["segs"], p["tr"] = segs, [a, b]
+        return "Rozpoznano %d słów" % sum(len(s["words"]) for s in segs)
+
+    def export(self, p, prog):
+        snap = json.loads(json.dumps(p))
+        if not snap.get("src") or not Path(snap["src"]).is_file():
+            raise RuntimeError("Brak pliku źródłowego")
+        if snap["out"] - snap["in"] < 0.5:
+            raise RuntimeError("Wybrany fragment jest za krótki")
+        base = re.sub(r"[^\w\- ]+", "", snap["name"], flags=re.U).strip()[:60] or "klip"
+        d = self.out_dir()
+        n = 1
+        while (d / ("%s_%d.mp4" % (base, n))).exists():
+            n += 1
+        out = d / ("%s_%d.mp4" % (base, n))
+        self.ffmpeg(p["id"], build_cmd(snap, out), snap["out"] - snap["in"], prog, "Eksportuję")
+        with self.lock:
+            p["outputs"] = ([{"file": str(out), "name": out.name, "at": time.time()}] + (p.get("outputs") or []))[:20]
+        return "Zapisano: " + out.name
+
+    # --- API
+    def post(self, path, d):
+        pid = d.get("id")
+        p = self.get(pid) if pid else None
+        if path == "/api/new":
+            url = (d.get("url") or "").strip()
+            if not re.match(r"https?://", url):
+                return {"error": "Wklej pełny link zaczynający się od https://"}
+            p = new_project()
+            p["url"], p["name"] = url, "Pobieranie…"
+            with self.lock:
+                self.projects.insert(0, p)
+                self.settings["last"] = p["id"]
+            self.save()
+            self.job(p["id"], "download", lambda prog: self.download(p, prog))
+            return {"ok": True, "id": p["id"]}
+        if path == "/api/settings":
+            with self.lock:
+                for k in ("model", "out_dir", "last"):
+                    if k in d:
+                        self.settings[k] = str(d[k])[:400]
+            self.save()
+            return {"ok": True}
+        if path == "/api/template/delete":
+            with self.lock:
+                self.templates = [t for t in self.templates if t["name"] != d.get("name")]
+            self.save()
+            return {"ok": True}
+        if path == "/api/update":
+            return self.do_update()
+        if path == "/api/open":
+            return self.open_path(d)
+        if not p:
+            return {"error": "Nie znaleziono projektu"}
+        if path == "/api/save":
+            with self.lock:
+                for k in EDITABLE:
+                    if k in d.get("patch", {}):
+                        v = d["patch"][k]
+                        if isinstance(p.get(k), dict) and isinstance(v, dict):
+                            keep = {x: p[k][x] for x in ("file", "name") if k in ("overlay", "music") and x in p[k]}
+                            p[k].update(v)
+                            p[k].update(keep)
+                        else:
+                            p[k] = v
+                p["in"] = clamp(p["in"], 0, max(0, p["dur"] - 0.2))
+                p["out"] = clamp(p["out"], p["in"] + 0.2, p["dur"] or p["in"] + 0.2)
+            self.save()
+            return {"ok": True}
+        if path == "/api/delete":
+            self.cancel(pid)
+            with self.lock:
+                self.projects.remove(p)
+                self.jobs.pop(pid, None)
+            for f in SRC.glob(pid + ".*"):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+            self.save()
+            return {"ok": True}
+        if path == "/api/cancel":
+            return self.cancel(pid)
+        if path == "/api/clear":
+            with self.lock:
+                kind = d.get("kind")
+                if kind in ("overlay", "music"):
+                    p[kind]["file"] = ""
+                    p["srv"] += 1
+            self.save()
+            return {"ok": True}
+        if path == "/api/transcribe":
+            return self.job(pid, "transcribe", lambda prog: self.transcribe(p, prog))
+        if path == "/api/export":
+            return self.job(pid, "export", lambda prog: self.export(p, prog))
+        if path == "/api/template/save":
+            name = (d.get("name") or "").strip()[:60]
+            if not name:
+                return {"error": "Podaj nazwę szablonu"}
+            t = {"name": name}
+            for k in TEMPLATE_KEYS:
+                t[k] = json.loads(json.dumps(p[k]))
+            if not d.get("with_title"):
+                t["title"]["text"] = ""
+            with self.lock:
+                self.templates = [x for x in self.templates if x["name"] != name] + [t]
+            self.save()
+            return {"ok": True}
+        if path == "/api/template/apply":
+            t = next((x for x in self.templates if x["name"] == d.get("name")), None)
+            if not t:
+                return {"error": "Nie ma takiego szablonu"}
+            with self.lock:
+                for k in TEMPLATE_KEYS:
+                    v = json.loads(json.dumps(t[k]))
+                    if k == "title" and not v.get("text"):
+                        v["text"] = p["title"].get("text", "")
+                    if isinstance(p.get(k), dict):
+                        p[k].update(v)
+                    else:
+                        p[k] = v
+                p["srv"] += 1
+            self.save()
+            return {"ok": True}
+        return {"error": "Nieznane polecenie"}
+
+    def upload(self, q, rfile, length):
+        kind, name = q.get("kind", ""), os.path.basename(q.get("name", "plik"))
+        ext = Path(name).suffix.lower()
+        ok = {"overlay": (".png", ".webp", ".jpg", ".jpeg"), "music": (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"),
+              "video": (".mp4", ".mov", ".mkv", ".webm", ".ts", ".avi", ".m4v")}
+        if kind not in ok or ext not in ok[kind]:
+            return {"error": "Ten typ pliku nie jest obsługiwany: " + ext}
+        if kind == "video":
+            p = new_project()
+            p["name"] = "Wczytywanie…"
+            dst = SRC / (p["id"] + "_raw" + ext)
+        else:
+            p = self.get(q.get("id"))
+            if not p:
+                return {"error": "Nie znaleziono projektu"}
+            dst = ASSETS / (uuid.uuid4().hex[:12] + ext)
+        with open(dst, "wb") as fh:
+            left = length
+            while left > 0:
+                chunk = rfile.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                left -= len(chunk)
+        with self.lock:
+            if kind == "video":
+                self.projects.insert(0, p)
+                self.settings["last"] = p["id"]
+            else:
+                p[kind]["file"], p[kind]["on"] = dst.name, True
+                if kind == "music":
+                    p[kind]["name"] = name
+                p["srv"] += 1
+        self.save()
+        if kind == "video":
+            self.job(p["id"], "download", lambda prog: self.import_file(p, dst, name, prog))
+        return {"ok": True, "id": p["id"]}
+
+    def frame(self, pid, t):
+        p = self.get(pid)
+        if not p or not p.get("src"):
+            return None
+        snap = json.loads(json.dumps(p))
+        out = TMP / (pid + "_frame.jpg")
+        r = run(build_cmd(snap, out, frame_at=clamp(t, 0, max(0, snap["out"] - snap["in"] - 0.05))), timeout=60, cwd=BASE)
+        return out if r.returncode == 0 and out.is_file() else None
+
+    def open_path(self, d):
+        target = self.out_dir()
+        if d.get("file"):
+            f = Path(d["file"])
+            if f.is_file() and any(o["file"] == str(f) for p in self.projects for o in p.get("outputs") or []):
+                target = f
+        try:
+            if os.name == "nt":
+                if target.is_file():
+                    subprocess.Popen(["explorer", "/select,", str(target)])
+                else:
+                    os.startfile(str(target))
+            else:
+                subprocess.Popen(["xdg-open", str(target if target.is_dir() else target.parent)])
+        except Exception as e:
+            return {"error": "Nie udało się otworzyć folderu: " + str(e)[:120]}
+        return {"ok": True}
+
+    def do_update(self):
+        try:
+            changed = update_now()
+        except Exception as e:
+            return {"error": "Nie udało się sprawdzić aktualizacji: " + str(e)[:200]}
+        if not changed:
+            return {"ok": True, "updated": False}
+        self.restart = True
+
+        def bye():
+            time.sleep(1.2)
+            try:
+                import webview
+                for w in list(webview.windows):
+                    w.destroy()
+            except Exception:
+                pass
+            self.quit.set()
+        threading.Thread(target=bye, daemon=True).start()
+        self.save()
+        return {"ok": True, "updated": True}
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    app = None
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if not isinstance(body, (bytes, bytearray)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _file(self, f, ctype):
+        size = f.stat().st_size
+        a, b, code = 0, size - 1, 200
+        m = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                a = int(m.group(1))
+                b = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                a = max(0, size - int(m.group(2)))
+            if a > b or a >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            code = 206
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(b - a + 1))
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (a, b, size))
+        self.end_headers()
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(a)
+                left = b - a + 1
+                while left > 0:
+                    chunk = fh.read(min(1 << 18, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionError, OSError):
+            pass
+
+    def _local(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        origin = self.headers.get("Origin") or ""
+        return host in ("127.0.0.1", "localhost") and (not origin or origin in (
+            "http://127.0.0.1:%d" % PORT, "http://localhost:%d" % PORT))
+
+    def do_GET(self):
+        if not self._local():
+            return self._send(403, {"error": "odmowa"})
+        u = urllib.parse.urlparse(self.path)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        path = u.path
+        types = {".mp4": "video/mp4", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                 ".webp": "image/webp", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+                 ".ogg": "audio/ogg", ".aac": "audio/aac", ".flac": "audio/flac", ".ttf": "font/ttf",
+                 ".webm": "video/webm", ".mkv": "video/x-matroska"}
+        if path == "/":
+            return self._send(200, (BASE / "panel.html").read_bytes(), "text/html; charset=utf-8")
+        if path == "/api/state":
+            return self._send(200, self.app.state())
+        if path == "/api/frame":
+            f = self.app.frame(q.get("id"), q.get("t", 0))
+            if f:
+                return self._send(200, f.read_bytes(), "image/jpeg")
+            return self._send(500, {"error": "Nie udało się wygenerować klatki"})
+        m = re.fullmatch(r"/media/(src|asset|out|font)/([\w.\- %]+)", path)
+        if m:
+            kind, name = m.group(1), os.path.basename(urllib.parse.unquote(m.group(2)))
+            f = None
+            if kind == "src":
+                p = self.app.get(name)
+                f = Path(p["src"]) if p and p.get("src") else None
+            elif kind == "asset":
+                f = ASSETS / name
+            elif kind == "font":
+                f = BASE / "fonts" / name
+            elif kind == "out":
+                f = next((Path(o["file"]) for p in self.app.projects for o in p.get("outputs") or []
+                          if o["name"] == name), None)
+            if f and f.is_file():
+                return self._file(f, types.get(f.suffix.lower(), "application/octet-stream"))
+        self._send(404, {"error": "nie znaleziono"})
+
+    def do_POST(self):
+        if not self._local():
+            return self._send(403, {"error": "odmowa"})
+        u = urllib.parse.urlparse(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            if u.path == "/api/upload":
+                return self._send(200, self.app.upload(dict(urllib.parse.parse_qsl(u.query)), self.rfile, n))
+            d = json.loads(self.rfile.read(n) or b"{}")
+            self._send(200, self.app.post(u.path, d))
+        except Exception as e:
+            self._send(200, {"error": str(e)[:300]})
+
+
+# ---------------------------------------------------------------- aktualizacje i okno
+
+def git(*args, timeout=120):
+    exe = which("git")
+    if not exe:
+        raise RuntimeError("brak programu git")
+    r = run([exe, *args], cwd=BASE, timeout=timeout)
+    if r.returncode:
+        raise RuntimeError((r.stderr or r.stdout).strip()[-200:] or "git zwrócił błąd")
+    return r.stdout.strip()
+
+
+def current_version():
+    try:
+        return git("log", "-1", "--format=%h, %cd", "--date=format:%d.%m %H:%M", timeout=15)
+    except Exception:
+        return "nieznana"
+
+
+def update_now():
+    """Pobiera nowa wersje z GitHuba. Zwraca True, jesli cos sie zmienilo."""
+    git("fetch", "-q", "origin", timeout=20)
+    if git("rev-list", "--count", "HEAD..@{u}") == "0":
+        return False
+    git("pull", "--ff-only", "-q")
+    req, mark = BASE / "requirements.txt", BASE / ".venv" / "req.txt"
+    if mark.parent.exists() and (not mark.exists() or mark.read_bytes() != req.read_bytes()):
+        r = run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], timeout=900)
+        if r.returncode == 0:
+            shutil.copyfile(req, mark)
+    return True
+
+
+def relaunch():
+    args = [a for a in sys.argv[1:] if a != "--restarted"]
+    subprocess.Popen([sys.executable, str(BASE / "app.py"), *args, "--restarted"], cwd=str(BASE),
+                     creationflags=NO_WINDOW)
+
+
+def open_window(url):
+    try:
+        import webview
+    except Exception:
+        return False
+    try:
+        webview.settings["ALLOW_DOWNLOADS"] = True
+    except Exception:
+        pass
+    webview.create_window("Kadr", url, width=1440, height=920, min_size=(1100, 700), maximized=True)
+    try:
+        webview.start(private_mode=False, storage_path=str(DATA / "webview"))
+    except TypeError:
+        webview.start()
+    return True
+
+
+def main():
+    restarted = "--restarted" in sys.argv
+    if not restarted and "--no-update" not in sys.argv:
+        try:                       # cicha aktualizacja przy starcie
+            if update_now():
+                relaunch()
+                return
+        except Exception:
+            pass
+    app = App()
+    Handler.app = app
+    app.version = current_version()
+    app.quit = threading.Event()
+    app.restart = False
+    url = "http://%s:%d" % (HOST, PORT)
+    srv = None
+    for _ in range(40 if restarted else 1):
+        try:
+            srv = ThreadingHTTPServer((HOST, PORT), Handler)
+            break
+        except OSError:
+            time.sleep(0.5)
+    if srv is None:                # aplikacja juz dziala - pokaz tylko okno
+        if not open_window(url):
+            webbrowser.open(url)
+        return
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        if "--browser" in sys.argv or "--no-browser" in sys.argv or not open_window(url):
+            if "--no-browser" not in sys.argv:
+                webbrowser.open(url)
+            app.quit.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.save()
+        for pid in list(app.procs):
+            app.cancel(pid)
+        srv.server_close()
+        if app.restart:
+            relaunch()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        import traceback
+        DATA.mkdir(parents=True, exist_ok=True)
+        with open(DATA / "kadr.log", "a", encoding="utf-8") as fh:
+            fh.write(traceback.format_exc())
+        raise
