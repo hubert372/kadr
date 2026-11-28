@@ -711,7 +711,7 @@ class App:
             import segno
             buf = io.BytesIO()
             segno.make(url, error="m").save(buf, kind="svg", scale=6, border=2, dark="#000", light="#fff",
-                                             xmldecl=False, svgns=True, nl=False)
+                                             xmldecl=False, svgns=True, nl=False, omitsize=True)
         except Exception:
             return {"error": "Brak biblioteki do kodów QR. Zamknij Kadr i uruchom start.bat, żeby ją doinstalować."}
         return {"ok": True, "svg": buf.getvalue().decode(), "url": url, "name": o["name"]}
