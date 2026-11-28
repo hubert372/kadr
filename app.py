@@ -7,7 +7,9 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -315,8 +317,10 @@ class App:
         self.file = DATA / "state.json"
         self.projects, self.templates, self.settings = [], [], {"model": "small", "out_dir": "", "last": ""}
         self.jobs, self.procs = {}, {}
-        self.version, self.whisper = "", None
+        self.version, self.whisper, self._phone = "", None, None
         self.load()
+        if not self.settings.get("phone_token"):
+            self.settings["phone_token"] = secrets.token_urlsafe(9)
 
     def load(self):
         try:
@@ -355,7 +359,8 @@ class App:
     def state(self):
         with self.lock:
             return {"projects": self.projects, "templates": [{"name": t["name"]} for t in self.templates],
-                    "settings": dict(self.settings, out_path=str(self.out_dir())), "jobs": self.jobs,
+                    "settings": dict({k: v for k, v in self.settings.items() if k != "phone_token"},
+                                     out_path=str(self.out_dir())), "jobs": self.jobs,
                     "version": self.version, "cap_styles": CAP_STYLES, "title_styles": TITLE_STYLES,
                     "deps": {"ffmpeg": bool(which("ffmpeg") and which("ffprobe"))}}
 
@@ -541,7 +546,7 @@ class App:
             return {"ok": True, "id": p["id"]}
         if path == "/api/settings":
             with self.lock:
-                for k in ("model", "out_dir", "last"):
+                for k in ("model", "out_dir", "last"):   # phone_token nie jest ustawiany z panelu
                     if k in d:
                         self.settings[k] = str(d[k])[:400]
             self.save()
@@ -555,6 +560,8 @@ class App:
             return self.do_update()
         if path == "/api/open":
             return self.open_path(d)
+        if path == "/api/qr":
+            return self.phone_qr(d.get("file"))
         if not p:
             return {"error": "Nie znaleziono projektu"}
         if path == "/api/save":
@@ -676,6 +683,39 @@ class App:
         r = run(build_cmd(snap, out, frame_at=clamp(t, 0, max(0, snap["out"] - snap["in"] - 0.05))), timeout=60, cwd=BASE)
         return out if r.returncode == 0 and out.is_file() else None
 
+    # --- gotowy klip na telefon (kod QR)
+    def outputs(self):
+        return [o for p in self.projects for o in p.get("outputs") or []]
+
+    def phone_qr(self, file):
+        o = next((o for o in self.outputs() if o["file"] == file and Path(o["file"]).is_file()), None)
+        if not o:
+            return {"error": "Nie znaleziono tego pliku. Wyeksportuj klip ponownie."}
+        try:
+            sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sk.connect(("8.8.8.8", 80))
+            ip = sk.getsockname()[0]
+            sk.close()
+        except OSError:
+            return {"error": "Komputer nie jest podłączony do sieci"}
+        if not self._phone:
+            try:
+                self._phone = ThreadingHTTPServer(("0.0.0.0", PORT + 1), PhoneHandler)
+                self._phone.daemon_threads = True
+                threading.Thread(target=self._phone.serve_forever, daemon=True).start()
+            except OSError as e:
+                return {"error": "Nie udało się włączyć udostępniania w sieci: " + str(e)[:120]}
+        url = "http://%s:%d/%s/?f=%s" % (ip, PORT + 1, self.settings["phone_token"], urllib.parse.quote(o["name"]))
+        try:
+            import io
+            import segno
+            buf = io.BytesIO()
+            segno.make(url, error="m").save(buf, kind="svg", scale=6, border=2, dark="#000", light="#fff",
+                                             xmldecl=False, svgns=True, nl=False)
+        except Exception:
+            return {"error": "Brak biblioteki do kodów QR. Zamknij Kadr i uruchom start.bat, żeby ją doinstalować."}
+        return {"ok": True, "svg": buf.getvalue().decode(), "url": url, "name": o["name"]}
+
     def open_path(self, d):
         target = self.out_dir()
         if d.get("file"):
@@ -738,7 +778,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _file(self, f, ctype):
+    def _file(self, f, ctype, download=None):
         size = f.stat().st_size
         a, b, code = 0, size - 1, 200
         m = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
@@ -758,6 +798,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
+        if download:
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8\'\'" + urllib.parse.quote(download))
         self.send_header("Content-Length", str(b - a + 1))
         if code == 206:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (a, b, size))
@@ -830,6 +872,46 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, self.app.post(u.path, d))
         except Exception as e:
             self._send(200, {"error": str(e)[:300]})
+
+
+PHONE_PAGE = """<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Kadr</title>
+<style>body{margin:0;padding:20px;background:#111;color:#f5f5f7;font:17px/1.4 -apple-system,system-ui,sans-serif;text-align:center}
+video{width:100%;max-width:340px;border-radius:14px;background:#000}
+a.b{display:block;max-width:340px;margin:18px auto 10px;padding:15px;border-radius:14px;background:#0a84ff;color:#fff;
+text-decoration:none;font-weight:600}p{color:#98989d;font-size:14px;max-width:340px;margin:8px auto}</style></head><body>
+<video src="v/__F__" controls playsinline preload="metadata"></video>
+<a class="b" href="v/__F__?dl=1" download="__N__">Pobierz film</a>
+<p>__N__</p><p>iPhone: po pobraniu otwórz plik i wybierz „Zachowaj wideo”, żeby trafił do Zdjęć.</p></body></html>"""
+
+
+class PhoneHandler(Handler):
+    """Serwer dla telefonu w domowej sieci: tylko odczyt wyeksportowanych klipow, dostep po tajnym adresie."""
+
+    def do_POST(self):
+        self._send(403, {"error": "tylko odczyt"})
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        parts = u.path.strip("/").split("/")
+        q = dict(urllib.parse.parse_qsl(u.query))
+        if not parts or not secrets.compare_digest(parts[0], self.app.settings.get("phone_token") or "-"):
+            return self._send(404, {"error": "nie znaleziono"})
+        find = lambda name: next((Path(o["file"]) for o in self.app.outputs()
+                                  if o["name"] == name and Path(o["file"]).is_file()), None)
+        if len(parts) == 1 and find(q.get("f", "")):
+            if not u.path.endswith("/"):
+                return self._send(404, {"error": "nie znaleziono"})
+            name = q["f"]
+            html = PHONE_PAGE.replace("__F__", urllib.parse.quote(name)).replace(
+                "__N__", name.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;"))
+            return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        if len(parts) == 3 and parts[1] == "v":
+            name = urllib.parse.unquote(parts[2])
+            f = find(name)
+            if f:
+                return self._file(f, "video/mp4", download=name if q.get("dl") else None)
+        self._send(404, {"error": "nie znaleziono"})
 
 
 # ---------------------------------------------------------------- aktualizacje i okno

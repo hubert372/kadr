@@ -106,6 +106,12 @@ h3:first-child{margin-top:0}
 #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:9px 16px;border-radius:99px;
   opacity:0;transition:opacity .25s;pointer-events:none;max-width:80vw}
 #toast.on{opacity:1}
+dialog{border:0;border-radius:18px;padding:22px;background:var(--panel);color:var(--ink);width:340px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.35)}
+dialog::backdrop{background:rgba(0,0,0,.4)}
+dialog h2{font-size:17px;margin:0 0 14px}
+#qrsvg svg{width:230px;height:230px;border-radius:10px;display:block;margin:0 auto}
+#qrname{margin:10px 0 0;font-weight:600;overflow-wrap:anywhere}
+dialog .note{margin:8px 0 16px}
 .hide{display:none!important}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -168,6 +174,9 @@ h3:first-child{margin-top:0}
 <input type="file" id="fvideo" class="hide" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
 <input type="file" id="foverlay" class="hide" accept=".png,.webp,.jpg,.jpeg">
 <input type="file" id="fmusic" class="hide" accept=".mp3,.wav,.m4a,.ogg,.aac,.flac">
+<dialog id="qr"><h2>Pobierz na telefon</h2><div id="qrsvg"></div><p id="qrname"></p>
+  <p class="note">Zeskanuj kod aparatem telefonu. Telefon i komputer muszą być w tej samej sieci Wi-Fi. Jeśli Windows zapyta o zaporę, zezwól na sieci prywatne.</p>
+  <button class="pri" onclick="this.closest('dialog').close()">Gotowe</button></dialog>
 <div id="toast" role="status"></div>
 <script>
 const $=id=>document.getElementById(id), v=$('v'), mus=$('mus'), cv=$('cv'), cx=cv.getContext('2d');
@@ -367,7 +376,7 @@ function renderPane(){
       <button class="pri" style="width:100%;padding:10px" data-act="export" ${busy()||!P.src?'disabled':''}>Eksportuj klip ${(P.out-P.in).toFixed(1)} s</button>
       <p class="note">Plik MP4 1080 × 1920, 30 kl./s. Zapis do: ${esc(S.settings.out_path)}</p>
       <div class="row f" style="margin-top:8px"><button data-act="openout">Otwórz folder</button></div>`;
-    if(outs.length)h+=`<h3>Gotowe pliki</h3>`+outs.map(o=>`<div class="out"><span title="${esc(o.file)}">${esc(o.name)}</span><button data-show="${esc(o.file)}">Pokaż</button></div>`).join('');
+    if(outs.length)h+=`<h3>Gotowe pliki</h3>`+outs.map(o=>`<div class="out"><span title="${esc(o.file)}">${esc(o.name)}</span><button data-qr="${esc(o.file)}">Kod QR</button><button data-show="${esc(o.file)}">Pokaż</button></div>`).join('');
     h+=`<h3>Szablony</h3><p class="note" style="margin:-4px 0 10px">Szablon zapisuje kadr, style tytułu i napisów, nakładkę oraz muzykę.</p>`;
     h+=S.templates.map(t=>`<div class="out"><span>${esc(t.name)}</span><button data-tpl="${esc(t.name)}">Użyj</button><button class="quiet red" data-tpldel="${esc(t.name)}">Usuń</button></div>`).join('')||'<p class="note">Nie masz jeszcze szablonów.</p>';
     h+=`<div class="row f" style="margin-top:10px"><input type="text" id="tplname" placeholder="Nazwa nowego szablonu"><button data-act="tplsave">Zapisz</button></div>`;
@@ -400,6 +409,7 @@ $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b
     if(d.style==='caps'){o.words=st.words;o.hi=st.hi}P._seq=(P._seq||0)+1;touch([d.style]);renderPane();return}
   if(d.delseg!==undefined){P.segs.splice(+d.delseg,1);P._seq=(P._seq||0)+1;touch(['segs']);renderPane();return}
   if(d.show){api('/api/open',{file:d.show});return}
+  if(d.qr){const r=await api('/api/qr',{file:d.qr});if(r.ok){$('qrsvg').innerHTML=r.svg;$('qrname').textContent=r.name;$('qr').showModal()}return}
   if(d.tpl){await flush();await api('/api/template/apply',{id:P.id,name:d.tpl});toast('Zastosowano szablon „'+d.tpl+'”');poll();return}
   if(d.tpldel){await api('/api/template/delete',{name:d.tpldel});await poll();renderPane();return}
   const a=d.act;if(!a)return;
