@@ -2,3 +2,4 @@
 yt-dlp>=2025.1.1
 faster-whisper>=1.0
 segno>=1.5
+cryptography>=42

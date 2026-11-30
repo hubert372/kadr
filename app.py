@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -317,7 +318,7 @@ class App:
         self.file = DATA / "state.json"
         self.projects, self.templates, self.settings = [], [], {"model": "small", "out_dir": "", "last": ""}
         self.jobs, self.procs = {}, {}
-        self.version, self.whisper, self._phone = "", None, None
+        self.version, self.whisper, self._phone, self._phone_tls = "", None, None, None
         self.load()
         if not self.settings.get("phone_token"):
             self.settings["phone_token"] = secrets.token_urlsafe(9)
@@ -359,7 +360,7 @@ class App:
     def state(self):
         with self.lock:
             return {"projects": self.projects, "templates": [{"name": t["name"]} for t in self.templates],
-                    "settings": dict({k: v for k, v in self.settings.items() if k != "phone_token"},
+                    "settings": dict({k: v for k, v in self.settings.items() if not k.startswith("phone_")},
                                      out_path=str(self.out_dir())), "jobs": self.jobs,
                     "version": self.version, "cap_styles": CAP_STYLES, "title_styles": TITLE_STYLES,
                     "deps": {"ffmpeg": bool(which("ffmpeg") and which("ffprobe"))}}
@@ -561,7 +562,7 @@ class App:
         if path == "/api/open":
             return self.open_path(d)
         if path == "/api/qr":
-            return self.phone_qr(d.get("file"))
+            return self.phone_qr(d.get("file"), bool(d.get("share")))
         if not p:
             return {"error": "Nie znaleziono projektu"}
         if path == "/api/save":
@@ -687,7 +688,38 @@ class App:
     def outputs(self):
         return [o for p in self.projects for o in p.get("outputs") or []]
 
-    def phone_qr(self, file):
+    def phone_cert(self, ip):
+        """Wlasny certyfikat dla adresu komputera w sieci domowej (potrzebny, zeby telefon pozwolil udostepniac plik)."""
+        crt, key = DATA / "phone_cert.pem", DATA / "phone_key.pem"
+        if crt.is_file() and key.is_file() and self.settings.get("phone_cert_ip") == ip:
+            return crt, key
+        import datetime
+        import ipaddress
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        k = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Kadr " + ip)])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=365))
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(ip))]), critical=False)
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .sign(k, hashes.SHA256()))
+        key.write_bytes(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                        serialization.NoEncryption()))
+        crt.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        self.settings["phone_cert_ip"] = ip
+        self.save()
+        if self._phone_tls:            # adres sie zmienil - serwer musi wstac z nowym certyfikatem
+            self._phone_tls.shutdown()
+            self._phone_tls.server_close()
+            self._phone_tls = None
+        return crt, key
+
+    def phone_qr(self, file, share=False):
         o = next((o for o in self.outputs() if o["file"] == file and Path(o["file"]).is_file()), None)
         if not o:
             return {"error": "Nie znaleziono tego pliku. Wyeksportuj klip ponownie."}
@@ -706,6 +738,26 @@ class App:
             except OSError as e:
                 return {"error": "Nie udało się włączyć udostępniania w sieci: " + str(e)[:120]}
         url = "http://%s:%d/%s/?f=%s" % (ip, PORT + 1, self.settings["phone_token"], urllib.parse.quote(o["name"]))
+        if share:
+            try:
+                crt, key = self.phone_cert(ip)
+            except ImportError:
+                return {"error": "Brakuje biblioteki do bezpiecznego połączenia. Zamknij Kadr i uruchom start.bat."}
+            except Exception as e:
+                return {"error": "Nie udało się przygotować bezpiecznego połączenia: " + str(e)[:120]}
+            if not self._phone_tls:
+                try:
+                    srv = ThreadingHTTPServer(("0.0.0.0", PORT + 2), PhoneHandler)
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    ctx.load_cert_chain(str(crt), str(key))
+                    srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+                    srv.daemon_threads = True
+                    threading.Thread(target=srv.serve_forever, daemon=True).start()
+                    self._phone_tls = srv
+                except OSError as e:
+                    return {"error": "Nie udało się włączyć udostępniania w sieci: " + str(e)[:120]}
+            url = "https://%s:%d/%s/?f=%s" % (ip, PORT + 2, self.settings["phone_token"],
+                                              urllib.parse.quote(o["name"]))
         try:
             import io
             import segno
@@ -878,11 +930,26 @@ PHONE_PAGE = """<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Kadr</title>
 <style>body{margin:0;padding:20px;background:#111;color:#f5f5f7;font:17px/1.4 -apple-system,system-ui,sans-serif;text-align:center}
 video{width:100%;max-width:340px;border-radius:14px;background:#000}
-a.b{display:block;max-width:340px;margin:18px auto 10px;padding:15px;border-radius:14px;background:#0a84ff;color:#fff;
-text-decoration:none;font-weight:600}p{color:#98989d;font-size:14px;max-width:340px;margin:8px auto}</style></head><body>
+.b{display:block;width:100%;max-width:340px;margin:14px auto 0;padding:15px;border:0;border-radius:14px;background:#0a84ff;color:#fff;
+text-decoration:none;font:inherit;font-weight:600;box-sizing:border-box}.b.s{background:#2c2c2e}.b:disabled{opacity:.5}
+p{color:#98989d;font-size:14px;max-width:340px;margin:10px auto}</style></head><body>
 <video src="v/__F__" controls playsinline preload="metadata"></video>
-<a class="b" href="v/__F__?dl=1" download="__N__">Pobierz film</a>
-<p>__N__</p><p>iPhone: po pobraniu otwórz plik i wybierz „Zachowaj wideo”, żeby trafił do Zdjęć.</p></body></html>"""
+<button class="b" id="sh" hidden disabled>Przygotowuję film…</button>
+<a class="b s" id="dl" href="v/__F__?dl=1" download="__N__">Pobierz film</a>
+<p id="tip"></p><p>__N__</p>
+<script>
+const sh=document.getElementById('sh'),tip=document.getElementById('tip'),name=decodeURIComponent("__F__");let file=null;
+tip.textContent='iPhone: po pobraniu otwórz plik i wybierz „Zachowaj wideo”, żeby trafił do Zdjęć.';
+if(window.isSecureContext&&navigator.share&&navigator.canShare){
+  sh.hidden=false;
+  fetch('v/__F__').then(r=>r.blob()).then(b=>{file=new File([b],name,{type:'video/mp4'});
+    if(!navigator.canShare({files:[file]}))throw 0;
+    sh.disabled=false;sh.textContent='Otwórz w TikToku';
+    tip.textContent='Po kliknięciu wybierz TikTok z listy aplikacji. Film otworzy się od razu w edytorze TikToka.';
+  }).catch(()=>{sh.hidden=true});
+  sh.onclick=()=>navigator.share({files:[file]}).catch(()=>{});
+}
+</script></body></html>"""
 
 
 class PhoneHandler(Handler):

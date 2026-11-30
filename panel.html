@@ -174,7 +174,9 @@ dialog .note{margin:8px 0 16px}
 <input type="file" id="fvideo" class="hide" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
 <input type="file" id="foverlay" class="hide" accept=".png,.webp,.jpg,.jpeg">
 <input type="file" id="fmusic" class="hide" accept=".mp3,.wav,.m4a,.ogg,.aac,.flac">
-<dialog id="qr"><h2>Pobierz na telefon</h2><div id="qrsvg"></div><p id="qrname"></p>
+<dialog id="qr"><h2>Wyślij na telefon</h2>
+  <div class="seg" style="margin-bottom:14px"><button id="qrm0" class="on">Pobierz</button><button id="qrm1">Otwórz w TikToku</button></div>
+  <div id="qrsvg"></div><p id="qrname"></p><p class="note" id="qrtip" style="margin-bottom:0"></p>
   <p class="note">Zeskanuj kod aparatem telefonu. Telefon i komputer muszą być w tej samej sieci Wi-Fi. Jeśli Windows zapyta o zaporę, zezwól na sieci prywatne.</p>
   <button class="pri" onclick="this.closest('dialog').close()">Gotowe</button></dialog>
 <div id="toast" role="status"></div>
@@ -409,7 +411,7 @@ $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b
     if(d.style==='caps'){o.words=st.words;o.hi=st.hi}P._seq=(P._seq||0)+1;touch([d.style]);renderPane();return}
   if(d.delseg!==undefined){P.segs.splice(+d.delseg,1);P._seq=(P._seq||0)+1;touch(['segs']);renderPane();return}
   if(d.show){api('/api/open',{file:d.show});return}
-  if(d.qr){const r=await api('/api/qr',{file:d.qr});if(r.ok){$('qrsvg').innerHTML=r.svg;$('qrname').textContent=r.name;$('qr').showModal()}return}
+  if(d.qr){qrFile=d.qr;if(await showQr(localStorage.kadrQrShare==='1')||await showQr(false))$('qr').showModal();return}
   if(d.tpl){await flush();await api('/api/template/apply',{id:P.id,name:d.tpl});toast('Zastosowano szablon „'+d.tpl+'”');poll();return}
   if(d.tpldel){await api('/api/template/delete',{name:d.tpldel});await poll();renderPane();return}
   const a=d.act;if(!a)return;
@@ -428,6 +430,12 @@ function bindCam(){const c=$('camcv');if(!c)return;let start=null;
   c.onpointermove=e=>{if(!start)return;const[x,y]=at(e);P.layout.cam={x:Math.min(x,start[0]),y:Math.min(y,start[1]),w:Math.max(.05,Math.abs(x-start[0])),h:Math.max(.05,Math.abs(y-start[1]))}};
   c.onpointerup=c.onpointercancel=()=>{if(start){start=null;touch(['layout'])}}}
 
+let qrFile='';
+async function showQr(share){const r=await api('/api/qr',{file:qrFile,share});if(!r.ok)return false;
+  $('qrsvg').innerHTML=r.svg;$('qrname').textContent=r.name;$('qrm0').classList.toggle('on',!share);$('qrm1').classList.toggle('on',share);
+  $('qrtip').textContent=share?'Za pierwszym razem telefon pokaże ostrzeżenie o połączeniu. Na iPhonie kliknij „Pokaż szczegóły”, potem „odwiedź tę witrynę”. To Twój własny komputer w domowej sieci. Potem kliknij „Otwórz w TikToku” i wybierz TikTok z listy.':'Strona z przyciskiem pobierania, bez ostrzeżeń.';
+  localStorage.kadrQrShare=share?'1':'0';return true}
+$('qrm0').onclick=()=>showQr(false);$('qrm1').onclick=()=>showQr(true);
 // ---------- nowy projekt, pliki, aktualizacje
 $('newf').onsubmit=async e=>{e.preventDefault();const u=$('url').value.trim();if(!u)return;const r=await api('/api/new',{url:u});if(r.ok){$('url').value='';pid=r.id;P=null;poll()}};
 $('pickv').onclick=()=>$('fvideo').click();
