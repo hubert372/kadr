@@ -481,11 +481,14 @@ class App:
         return f
 
     def join(self, p, raw, skip, prog, trans="cut", sfx="auto"):
-        """Dokleja nowy plik na koniec obecnego fragmentu (poczatek-koniec) i robi z tego nowe zrodlo projektu."""
+        """Dokleja nowy plik na koniec obecnego fragmentu. Obie czesci sa zapisywane osobno,
+        wiec przejscie i dzwiek mozna potem zmieniac bez dolaczania od nowa."""
+        ts = int(time.time())
+        fa, fb = SRC / ("%s_ja%d.mp4" % (p["id"], ts)), SRC / ("%s_jb%d.mp4" % (p["id"], ts))
         try:
             if not p.get("src") or not Path(p["src"]).is_file():
                 raise RuntimeError("Projekt nie ma jeszcze filmu, do którego można coś dołączyć")
-            prog(3, "Sprawdzam dołączany plik")
+            prog(2, "Sprawdzam dołączany plik")
             add = probe(raw)
             a, b = float(p["in"]), float(p["out"])
             d1 = max(0.2, b - a)
@@ -493,60 +496,108 @@ class App:
             d2 = max(0.2, add["dur"] - skip)
             w0, h0 = even(p["w"]), even(p["h"])
             norm = ",setsar=1,fps=30,format=yuv420p"
-            fc = ["[0:v]scale=%d:%d%s[v0]" % (w0, h0, norm)]
+            enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-c:a", "aac", "-b:a", "192k",
+                   "-ar", "48000", "-ac", "2", "-progress", "pipe:1", "-nostats"]
+            silent = lambda has, d: [] if has else ["-f", "lavfi", "-t", "%.3f" % d, "-i", "anullsrc=r=48000:cl=stereo"]
+            vf_a = "scale=%d:%d%s" % (w0, h0, norm)
+            cmd = (["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", "%.3f" % a, "-t", "%.3f" % d1,
+                    "-i", p["src"]] + silent(p.get("audio"), d1) +
+                   ["-filter_complex", "[0:v]%s[v]" % vf_a, "-map", "[v]", "-map", "0:a:0" if p.get("audio") else "1:a",
+                    "-t", "%.3f" % d1] + enc + [str(fa)])
+            self.ffmpeg(p["id"], cmd, d1, lambda pct, m="": prog(5 + pct * 0.3, m), "Przygotowuję pierwszą część")
             if abs(add["w"] / add["h"] - w0 / h0) < 0.02:
-                fc.append("[1:v]scale=%d:%d%s[v1]" % (w0, h0, norm))
+                vf_b = "[0:v]scale=%d:%d%s[v]" % (w0, h0, norm)
             else:   # inne proporcje: caly obraz na rozmytej kopii, jak w ukladzie "Rozmyte tlo"
-                fc.append("[1:v]split[jb][jf];[jb]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-                          "boxblur=20:2,eq=brightness=-0.12[jbg];[jf]scale=%d:%d:force_original_aspect_ratio=decrease[jfg];"
-                          "[jbg][jfg]overlay=(W-w)/2:(H-h)/2%s[v1]" % (w0, h0, w0, h0, w0, h0, norm))
-            for i, (has, d) in enumerate(((p.get("audio"), d1), (add["audio"], d2))):
-                if has:
-                    fc.append("[%d:a]aformat=sample_rates=48000:channel_layouts=stereo[a%d]" % (i, i))
-                else:
-                    fc.append("anullsrc=r=48000:cl=stereo,atrim=0:%.3f[a%d]" % (d, i))
-            xf = {"slide": "slideleft", "zoom": "zoomin", "flash": "fadewhite"}.get(trans)
-            T = 0.35 if trans != "flash" else 0.3
-            if xf and d1 > T + 0.2 and d2 > T + 0.2:
-                cut = d1 - T   # moment przejscia w gotowym pliku
-                fc.append("[v0]settb=AVTB[x0];[v1]settb=AVTB[x1];[x0][x1]xfade=transition=%s:duration=%.2f:offset=%.3f[v]"
-                          % (xf, T, cut))
-                fc.append("[a0][a1]acrossfade=d=%.2f[am]" % T)
-            else:
-                cut, xf = d1, None
-                fc.append("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][am]")
-            if sfx == "auto":
-                sfx = {"slide": "whoosh", "zoom": "whoosh", "flash": "hit"}.get(trans, "none")
-            sf = self.sfx_file(sfx)
-            inputs = ["-ss", "%.3f" % a, "-t", "%.3f" % d1, "-i", p["src"], "-ss", "%.3f" % skip, "-i", str(raw)]
-            if sf:
-                # whoosh zaczyna sie chwile przed przejsciem, uderzenie i ka-ching dokladnie na nim
-                at = max(0.0, cut - (0.2 if sfx == "whoosh" else 0.0) + (T / 2 if sfx != "whoosh" and xf else 0.0))
-                inputs += ["-i", str(sf)]
-                fc.append("[2:a]volume=0.8,adelay=%d|%d[sx];[am][sx]amix=inputs=2:duration=first:dropout_transition=0:"
-                          "normalize=0[a]" % (at * 1000, at * 1000))
-            else:
-                fc.append("[am]anull[a]")
-            f = SRC / ("%s_j%d.mp4" % (p["id"], int(time.time())))
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs + [
-                   "-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
-                   "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-                   "-progress", "pipe:1", "-nostats", str(f)]
-            self.ffmpeg(p["id"], cmd, d1 + d2, prog, "Łączę klipy")
+                vf_b = ("[0:v]split[jb][jf];[jb]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                        "boxblur=20:2,eq=brightness=-0.12[jbg];[jf]scale=%d:%d:force_original_aspect_ratio=decrease[jfg];"
+                        "[jbg][jfg]overlay=(W-w)/2:(H-h)/2%s[v]" % (w0, h0, w0, h0, w0, h0, norm))
+            cmd = (["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", "%.3f" % skip, "-i", str(raw)] +
+                   silent(add["audio"], d2) +
+                   ["-filter_complex", vf_b, "-map", "[v]", "-map", "0:a:0" if add["audio"] else "1:a",
+                    "-t", "%.3f" % d2] + enc + [str(fb)])
+            self.ffmpeg(p["id"], cmd, d2, lambda pct, m="": prog(35 + pct * 0.2, m), "Przygotowuję dołączany klip")
+            d1, d2 = probe(fa)["dur"], probe(fb)["dur"]
+            jn = {"a": str(fa), "b": str(fb), "d1": d1, "d2": d2, "trans": trans, "sfx": sfx, "cut": None}
+            f, cut = self.render_join(p["id"], jn, lambda pct, m="": prog(55 + pct * 0.45, m))
             info = probe(f)
+        except Exception:
+            fa.unlink(missing_ok=True)
+            fb.unlink(missing_ok=True)
+            raise
         finally:
             Path(raw).unlink(missing_ok=True)
         with self.lock:
-            p["undo_join"] = {k: json.loads(json.dumps(p.get(k))) for k in ("src", "dur", "w", "h", "audio", "in", "out", "segs", "tr")}
+            p["undo_join"] = {k: json.loads(json.dumps(p.get(k))) for k in
+                              ("src", "dur", "w", "h", "audio", "in", "out", "segs", "tr", "joined")}
             segs = []
             for s in p.get("segs") or []:   # napisy z pierwszej czesci przesuwaja sie razem z nia
                 ws = [dict(w, s=round(w["s"] - a, 2), e=round(w["e"] - a, 2)) for w in s["words"] if w["s"] >= a and w["e"] <= b]
                 if ws:
                     segs.append({"s": ws[0]["s"], "e": ws[-1]["e"], "words": ws})
+            jn["cut"] = cut
             p.update(src=str(f), dur=info["dur"], w=info["w"], h=info["h"], audio=True, segs=segs,
-                     tr=[0.0, round(d1, 2)] if segs else None)
+                     tr=[0.0, round(d1, 2)] if segs else None, joined=jn)
             p["in"], p["out"] = 0.0, round(info["dur"], 2)
         return "Dołączono klip (%.1f s), razem %.1f s" % (d2, info["dur"])
+
+    def render_join(self, pid, jn, prog):
+        """Sklada dwie zapisane czesci z wybranym przejsciem i dzwiekiem. Zwraca (plik, moment przejscia)."""
+        d1, d2, trans, sfx = jn["d1"], jn["d2"], jn.get("trans") or "cut", jn.get("sfx") or "auto"
+        xf = {"slide": "slideleft", "zoom": "zoomin", "flash": "fadewhite"}.get(trans)
+        T = 0.35 if trans != "flash" else 0.3
+        fc = ["[0:v]settb=AVTB[x0]", "[1:v]settb=AVTB[x1]"]
+        if xf and d1 > T + 0.2 and d2 > T + 0.2:
+            cut = d1 - T   # moment przejscia w gotowym pliku
+            fc.append("[x0][x1]xfade=transition=%s:duration=%.2f:offset=%.3f[v]" % (xf, T, cut))
+            fc.append("[0:a][1:a]acrossfade=d=%.2f[am]" % T)
+        else:
+            cut, xf = d1, None
+            fc.append("[x0][0:a][x1][1:a]concat=n=2:v=1:a=1[v][am]")
+        if sfx == "auto":
+            sfx = {"slide": "whoosh", "zoom": "whoosh", "flash": "hit"}.get(trans, "none")
+        sf = self.sfx_file(sfx)
+        inputs = ["-i", jn["a"], "-i", jn["b"]]
+        if sf:
+            # whoosh zaczyna sie chwile przed przejsciem, uderzenie i ka-ching na jego srodku
+            at = max(0.0, cut - (0.2 if sfx == "whoosh" else 0.0) + (T / 2 if sfx != "whoosh" and xf else 0.0))
+            inputs += ["-i", str(sf)]
+            fc.append("[2:a]volume=0.8,adelay=%d|%d[sx];[am][sx]amix=inputs=2:duration=first:dropout_transition=0:"
+                      "normalize=0[a]" % (at * 1000, at * 1000))
+        else:
+            fc.append("[am]anull[a]")
+        f = SRC / ("%s_j%d.mp4" % (pid, int(time.time() * 1000)))
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs + [
+               "-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+               "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+               "-progress", "pipe:1", "-nostats", str(f)]
+        self.ffmpeg(pid, cmd, d1 + d2, prog, "Składam przejście")
+        return f, round(cut, 3)
+
+    def rejoin(self, p, trans, sfx, prog):
+        """Zmienia przejscie lub dzwiek ostatniego dolaczenia: sklada czesci od nowa i podmienia zrodlo."""
+        jn = json.loads(json.dumps(p.get("joined") or {}))
+        if not jn or not Path(jn.get("a", "")).is_file() or not Path(jn.get("b", "")).is_file():
+            raise RuntimeError("Brak zapisanych części – dołącz klip jeszcze raz")
+        jn["trans"], jn["sfx"] = trans, sfx
+        f, cut = self.render_join(p["id"], jn, prog)
+        info = probe(f)
+        with self.lock:
+            old_src, old_cut, old_dur = p["src"], (p.get("joined") or {}).get("cut") or cut, p["dur"]
+            shift = cut - old_cut
+            for s in p.get("segs") or []:   # napisy z drugiej czesci przesuwaja sie razem z przejsciem
+                for w in s["words"]:
+                    if w["s"] >= old_cut:
+                        w["s"], w["e"] = round(w["s"] + shift, 2), round(w["e"] + shift, 2)
+                s["s"], s["e"] = s["words"][0]["s"], s["words"][-1]["e"]
+            jn["cut"] = cut
+            at_end = p["out"] >= old_dur - 0.05
+            p.update(src=str(f), dur=info["dur"], joined=jn)
+            p["out"] = round(info["dur"], 2) if at_end else min(p["out"], round(info["dur"], 2))
+            p["in"] = min(p["in"], max(0, p["out"] - 0.2))
+            keep = {(p.get("undo_join") or {}).get("src")}
+        if old_src not in keep and old_src != str(f):
+            Path(old_src).unlink(missing_ok=True)
+        return "Zmieniono przejście"
 
     def unjoin(self, p):
         u = p.get("undo_join")
@@ -704,6 +755,10 @@ class App:
             if (self.jobs.get(pid) or {}).get("kind") and not self.jobs[pid].get("done") and not self.jobs[pid].get("error"):
                 return {"error": "Poczekaj, aż skończy się bieżące zadanie"}
             return self.unjoin(p)
+        if path == "/api/rejoin":
+            trans = d.get("trans") if d.get("trans") in ("cut", "slide", "zoom", "flash") else "cut"
+            sfx = d.get("sfx") if d.get("sfx") in ("auto", "none", "whoosh", "hit", "ching") else "auto"
+            return self.job(pid, "join", lambda prog: self.rejoin(p, trans, sfx, prog))
         if path == "/api/transcribe":
             return self.job(pid, "transcribe", lambda prog: self.transcribe(p, prog))
         if path == "/api/export":
