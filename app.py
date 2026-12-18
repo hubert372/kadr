@@ -461,6 +461,65 @@ class App:
         self.attach(p, f, Path(name).stem)
         return "Wczytano"
 
+    def join(self, p, raw, skip, prog):
+        """Dokleja nowy plik na koniec obecnego fragmentu (poczatek-koniec) i robi z tego nowe zrodlo projektu."""
+        try:
+            if not p.get("src") or not Path(p["src"]).is_file():
+                raise RuntimeError("Projekt nie ma jeszcze filmu, do którego można coś dołączyć")
+            prog(3, "Sprawdzam dołączany plik")
+            add = probe(raw)
+            a, b = float(p["in"]), float(p["out"])
+            d1 = max(0.2, b - a)
+            skip = clamp(skip, 0, max(0, add["dur"] - 0.5))
+            d2 = max(0.2, add["dur"] - skip)
+            w0, h0 = even(p["w"]), even(p["h"])
+            norm = ",setsar=1,fps=30,format=yuv420p"
+            fc = ["[0:v]scale=%d:%d%s[v0]" % (w0, h0, norm)]
+            if abs(add["w"] / add["h"] - w0 / h0) < 0.02:
+                fc.append("[1:v]scale=%d:%d%s[v1]" % (w0, h0, norm))
+            else:   # inne proporcje: caly obraz na rozmytej kopii, jak w ukladzie "Rozmyte tlo"
+                fc.append("[1:v]split[jb][jf];[jb]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                          "boxblur=20:2,eq=brightness=-0.12[jbg];[jf]scale=%d:%d:force_original_aspect_ratio=decrease[jfg];"
+                          "[jbg][jfg]overlay=(W-w)/2:(H-h)/2%s[v1]" % (w0, h0, w0, h0, w0, h0, norm))
+            for i, (has, d) in enumerate(((p.get("audio"), d1), (add["audio"], d2))):
+                if has:
+                    fc.append("[%d:a]aformat=sample_rates=48000:channel_layouts=stereo[a%d]" % (i, i))
+                else:
+                    fc.append("anullsrc=r=48000:cl=stereo,atrim=0:%.3f[a%d]" % (d, i))
+            fc.append("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]")
+            f = SRC / ("%s_j%d.mp4" % (p["id"], int(time.time())))
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                   "-ss", "%.3f" % a, "-t", "%.3f" % d1, "-i", p["src"], "-ss", "%.3f" % skip, "-i", str(raw),
+                   "-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+                   "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                   "-progress", "pipe:1", "-nostats", str(f)]
+            self.ffmpeg(p["id"], cmd, d1 + d2, prog, "Łączę klipy")
+            info = probe(f)
+        finally:
+            Path(raw).unlink(missing_ok=True)
+        with self.lock:
+            p["undo_join"] = {k: json.loads(json.dumps(p.get(k))) for k in ("src", "dur", "w", "h", "audio", "in", "out", "segs", "tr")}
+            segs = []
+            for s in p.get("segs") or []:   # napisy z pierwszej czesci przesuwaja sie razem z nia
+                ws = [dict(w, s=round(w["s"] - a, 2), e=round(w["e"] - a, 2)) for w in s["words"] if w["s"] >= a and w["e"] <= b]
+                if ws:
+                    segs.append({"s": ws[0]["s"], "e": ws[-1]["e"], "words": ws})
+            p.update(src=str(f), dur=info["dur"], w=info["w"], h=info["h"], audio=True, segs=segs,
+                     tr=[0.0, round(d1, 2)] if segs else None)
+            p["in"], p["out"] = 0.0, round(info["dur"], 2)
+        return "Dołączono klip (%.1f s), razem %.1f s" % (d2, info["dur"])
+
+    def unjoin(self, p):
+        u = p.get("undo_join")
+        if not u or not Path(u.get("src") or "").is_file():
+            return {"error": "Nie ma czego cofnąć"}
+        with self.lock:
+            p.update(u)
+            p["undo_join"] = None
+            p["srv"] += 1
+        self.save()
+        return {"ok": True}
+
     def ffmpeg(self, pid, cmd, dur, prog, msg):
         pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                               errors="replace", cwd=str(BASE), creationflags=NO_WINDOW)
@@ -585,7 +644,7 @@ class App:
             with self.lock:
                 self.projects.remove(p)
                 self.jobs.pop(pid, None)
-            for f in SRC.glob(pid + ".*"):
+            for f in SRC.glob(pid + "*"):
                 try:
                     f.unlink()
                 except Exception:
@@ -602,6 +661,10 @@ class App:
                     p["srv"] += 1
             self.save()
             return {"ok": True}
+        if path == "/api/unjoin":
+            if (self.jobs.get(pid) or {}).get("kind") and not self.jobs[pid].get("done") and not self.jobs[pid].get("error"):
+                return {"error": "Poczekaj, aż skończy się bieżące zadanie"}
+            return self.unjoin(p)
         if path == "/api/transcribe":
             return self.job(pid, "transcribe", lambda prog: self.transcribe(p, prog))
         if path == "/api/export":
@@ -642,9 +705,18 @@ class App:
         ext = Path(name).suffix.lower()
         ok = {"overlay": (".png", ".webp", ".jpg", ".jpeg"), "music": (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"),
               "video": (".mp4", ".mov", ".mkv", ".webm", ".ts", ".avi", ".m4v")}
+        ok["join"] = ok["video"]
         if kind not in ok or ext not in ok[kind]:
             return {"error": "Ten typ pliku nie jest obsługiwany: " + ext}
-        if kind == "video":
+        if kind == "join":
+            p = self.get(q.get("id"))
+            if not p or not p.get("src"):
+                return {"error": "Najpierw wczytaj film, do którego chcesz coś dołączyć"}
+            cur = self.jobs.get(p["id"])
+            if cur and not cur.get("done") and not cur.get("error"):
+                return {"error": "Ten projekt ma już zadanie w toku"}
+            dst = TMP / ("join_" + uuid.uuid4().hex[:10] + ext)
+        elif kind == "video":
             p = new_project()
             p["name"] = "Wczytywanie…"
             dst = SRC / (p["id"] + "_raw" + ext)
@@ -661,6 +733,9 @@ class App:
                     break
                 fh.write(chunk)
                 left -= len(chunk)
+        if kind == "join":
+            pid = p["id"]
+            return self.job(pid, "join", lambda prog: self.join(p, dst, q.get("skip"), prog)) | {"id": pid}
         with self.lock:
             if kind == "video":
                 self.projects.insert(0, p)

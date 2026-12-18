@@ -172,6 +172,7 @@ dialog .note{margin:8px 0 16px}
 <video id="v" playsinline preload="auto" style="display:none"></video>
 <audio id="mus" loop preload="auto"></audio>
 <input type="file" id="fvideo" class="hide" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
+<input type="file" id="fjoin" class="hide" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
 <input type="file" id="foverlay" class="hide" accept=".png,.webp,.jpg,.jpeg">
 <input type="file" id="fmusic" class="hide" accept=".mp3,.wav,.m4a,.ogg,.aac,.flac">
 <dialog id="qr"><h2>Wyślij na telefon</h2>
@@ -342,6 +343,9 @@ function renderPane(){
     h+=rng(l.mode==='split'?'Powiększenie gry':'Powiększenie','layout.zoom',1,3,.01,x=>(+x).toFixed(2)+'×');
     h+=rng('Przesunięcie w poziomie','layout.x',0,1,.01,pctf)+rng('Przesunięcie w pionie','layout.y',0,1,.01,pctf);
     h+=`<button data-act="resetlay">Przywróć środek</button>`;
+    h+=`<h3>Łączenie klipów</h3><p class="note" style="margin:-4px 0 10px">Do obecnego fragmentu (${fmt(P.in)}–${fmt(P.out)}) dokleja na koniec drugi plik, np. wymianę w handlu. Inne proporcje dostają rozmyte tło. Potem możesz dalej przycinać, dodać napisy i eksportować całość.</p>`;
+    h+=`<div class="f row"><span class="grow lbl" style="margin:0">Pomiń początek dołączanego pliku (s)</span><input class="num" type="text" id="joinskip" value="0" style="width:70px!important"></div>`;
+    h+=`<div class="row f"><button class="pri grow" data-act="pickjoin" ${busy()||!P.src?'disabled':''}>Dołącz klip na koniec</button>${P.undo_join?`<button class="quiet" data-act="unjoin" ${busy()?'disabled':''}>Cofnij dołączenie</button>`:''}</div>`;
   }else if(tab==='tytul'){const T=P.title;
     h+=`<h3>Tytuł na filmie</h3><div class="f"><textarea data-k="title.text" placeholder="Np. POV: you let your little brother play GTA 6">${esc(T.text)}</textarea><p class="note">Enter robi nową linię. Puste pole oznacza brak tytułu.</p></div>`;
     h+=`<div class="lbl">Styl</div><div class="styles f">${Object.entries(S.title_styles).map(([k,st])=>`<button data-style="title" data-val="${k}" class="${T.style===k?'on':''}" style="${stylePrev(st)}">${esc(st.name)}</button>`).join('')}</div>`;
@@ -419,6 +423,8 @@ $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b
   else if(a==='transcribe'){await flush();const r=await api('/api/transcribe',{id:P.id});if(r.ok){await poll();renderPane()}}
   else if(a==='export'){await flush();const r=await api('/api/export',{id:P.id});if(r.ok){await poll();renderPane()}}
   else if(a==='openout')api('/api/open',{});
+  else if(a==='pickjoin')$('fjoin').click();
+  else if(a==='unjoin'){const r=await api('/api/unjoin',{id:P.id});if(r.ok){toast('Cofnięto dołączenie');poll()}}
   else if(a==='pickov')$('foverlay').click();else if(a==='pickmu')$('fmusic').click();
   else if(a==='ovfull'){Object.assign(P.overlay,{x:0,y:0,w:1});touch(['overlay']);renderPane()}
   else if(a==='clearov'||a==='clearmu'){await flush();await api('/api/clear',{id:P.id,kind:a==='clearov'?'overlay':'music'});poll()}
@@ -440,15 +446,17 @@ $('qrm0').onclick=()=>showQr(false);$('qrm1').onclick=()=>showQr(true);
 $('newf').onsubmit=async e=>{e.preventDefault();const u=$('url').value.trim();if(!u)return;const r=await api('/api/new',{url:u});if(r.ok){$('url').value='';pid=r.id;P=null;poll()}};
 $('pickv').onclick=()=>$('fvideo').click();
 async function upload(kind,file){toast('Wczytuję plik…');const q=new URLSearchParams({kind,name:file.name,id:P?P.id:''});
+  if(kind==='join')q.set('skip',parseFloat(($('joinskip')?.value||'0').replace(',','.'))||0);
   try{const r=await(await fetch('/api/upload?'+q,{method:'POST',body:file})).json();if(r.error){toast(r.error);return}if(kind==='video'){pid=r.id;P=null}poll()}catch(e){toast('Nie udało się wczytać pliku')}}
 $('fvideo').onchange=e=>{if(e.target.files[0])upload('video',e.target.files[0]);e.target.value=''};
+$('fjoin').onchange=async e=>{if(e.target.files[0]){await flush();upload('join',e.target.files[0])}e.target.value=''};
 $('foverlay').onchange=async e=>{if(e.target.files[0]){await flush();upload('overlay',e.target.files[0])}e.target.value=''};
 $('fmusic').onchange=async e=>{if(e.target.files[0]){await flush();upload('music',e.target.files[0])}e.target.value=''};
 $('upd').onclick=async()=>{const b=$('upd');b.disabled=true;b.textContent='Sprawdzam…';const r=await api('/api/update',{});b.disabled=false;b.textContent='Sprawdź aktualizacje';
   if(r.ok&&r.updated){updating=S.version;toast('Pobrano nową wersję. Uruchamiam ponownie…')}else if(r.ok)toast('Masz najnowszą wersję')};
 window.addEventListener('beforeunload',()=>{if(P&&dirty){const patch={};dirty.forEach(k=>patch[k]=P[k]);navigator.sendBeacon('/api/save',new Blob([JSON.stringify({id:P.id,patch})],{type:'application/json'}))}});
 let lastJobKey='';
-setInterval(async()=>{await poll();const j=P&&S.jobs[P.id],k=j?j.kind+(j.done?'d':j.error?'e':'r'):'';if(k!==lastJobKey){lastJobKey=k;if(tab==='napisy'||tab==='eksport')renderPane()}},1000);
+setInterval(async()=>{await poll();const j=P&&S.jobs[P.id],k=j?j.kind+(j.done?'d':j.error?'e':'r'):'';if(k!==lastJobKey){lastJobKey=k;if(tab==='napisy'||tab==='eksport'||tab==='kadr')renderPane()}},1000);
 poll().then(()=>{renderTabs();requestAnimationFrame(loop)});
 </script>
 </body>
