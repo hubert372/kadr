@@ -461,7 +461,26 @@ class App:
         self.attach(p, f, Path(name).stem)
         return "Wczytano"
 
-    def join(self, p, raw, skip, prog):
+    def sfx_file(self, name):
+        """Efekty dzwiekowe generowane przez ffmpeg (bez praw autorskich), zapisywane raz w data/assets."""
+        src = {
+            "whoosh": "anoisesrc=d=0.55:c=pink:a=0.9,highpass=f=350,lowpass=f=5000,"
+                      "afade=t=in:d=0.3:curve=exp,afade=t=out:st=0.3:d=0.25",
+            "hit": "aevalsrc='0.95*sin(2*PI*(70-40*t)*t)*exp(-5*t)+0.25*sin(2*PI*140*t)*exp(-14*t)':d=0.8",
+            "ching": "aevalsrc='(sin(2*PI*1568*t)+0.6*sin(2*PI*2093*t)+0.3*sin(2*PI*3136*t))*exp(-6*t)*0.35"
+                     "+gte(t,0.11)*(sin(2*PI*2093*(t-0.11))+0.5*sin(2*PI*3136*(t-0.11)))*exp(-5*(t-0.11))*0.35':d=0.9",
+        }.get(name)
+        if not src:
+            return None
+        f = ASSETS / ("sfx_%s_v1.wav" % name)
+        if not f.is_file():
+            r = run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", src,
+                     "-ac", "2", "-ar", "48000", str(f)], timeout=60)
+            if r.returncode or not f.is_file():
+                return None
+        return f
+
+    def join(self, p, raw, skip, prog, trans="cut", sfx="auto"):
         """Dokleja nowy plik na koniec obecnego fragmentu (poczatek-koniec) i robi z tego nowe zrodlo projektu."""
         try:
             if not p.get("src") or not Path(p["src"]).is_file():
@@ -486,10 +505,30 @@ class App:
                     fc.append("[%d:a]aformat=sample_rates=48000:channel_layouts=stereo[a%d]" % (i, i))
                 else:
                     fc.append("anullsrc=r=48000:cl=stereo,atrim=0:%.3f[a%d]" % (d, i))
-            fc.append("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]")
+            xf = {"slide": "slideleft", "zoom": "zoomin", "flash": "fadewhite"}.get(trans)
+            T = 0.35 if trans != "flash" else 0.3
+            if xf and d1 > T + 0.2 and d2 > T + 0.2:
+                cut = d1 - T   # moment przejscia w gotowym pliku
+                fc.append("[v0]settb=AVTB[x0];[v1]settb=AVTB[x1];[x0][x1]xfade=transition=%s:duration=%.2f:offset=%.3f[v]"
+                          % (xf, T, cut))
+                fc.append("[a0][a1]acrossfade=d=%.2f[am]" % T)
+            else:
+                cut, xf = d1, None
+                fc.append("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][am]")
+            if sfx == "auto":
+                sfx = {"slide": "whoosh", "zoom": "whoosh", "flash": "hit"}.get(trans, "none")
+            sf = self.sfx_file(sfx)
+            inputs = ["-ss", "%.3f" % a, "-t", "%.3f" % d1, "-i", p["src"], "-ss", "%.3f" % skip, "-i", str(raw)]
+            if sf:
+                # whoosh zaczyna sie chwile przed przejsciem, uderzenie i ka-ching dokladnie na nim
+                at = max(0.0, cut - (0.2 if sfx == "whoosh" else 0.0) + (T / 2 if sfx != "whoosh" and xf else 0.0))
+                inputs += ["-i", str(sf)]
+                fc.append("[2:a]volume=0.8,adelay=%d|%d[sx];[am][sx]amix=inputs=2:duration=first:dropout_transition=0:"
+                          "normalize=0[a]" % (at * 1000, at * 1000))
+            else:
+                fc.append("[am]anull[a]")
             f = SRC / ("%s_j%d.mp4" % (p["id"], int(time.time())))
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                   "-ss", "%.3f" % a, "-t", "%.3f" % d1, "-i", p["src"], "-ss", "%.3f" % skip, "-i", str(raw),
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs + [
                    "-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
                    "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
                    "-progress", "pipe:1", "-nostats", str(f)]
@@ -735,7 +774,9 @@ class App:
                 left -= len(chunk)
         if kind == "join":
             pid = p["id"]
-            return self.job(pid, "join", lambda prog: self.join(p, dst, q.get("skip"), prog)) | {"id": pid}
+            trans = q.get("trans") if q.get("trans") in ("cut", "slide", "zoom", "flash") else "cut"
+            sfx = q.get("sfx") if q.get("sfx") in ("auto", "none", "whoosh", "hit", "ching") else "auto"
+            return self.job(pid, "join", lambda prog: self.join(p, dst, q.get("skip"), prog, trans, sfx)) | {"id": pid}
         with self.lock:
             if kind == "video":
                 self.projects.insert(0, p)

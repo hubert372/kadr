@@ -345,6 +345,9 @@ function renderPane(){
     h+=`<button data-act="resetlay">Przywróć środek</button>`;
     h+=`<h3>Łączenie klipów</h3><p class="note" style="margin:-4px 0 10px">Do obecnego fragmentu (${fmt(P.in)}–${fmt(P.out)}) dokleja na koniec drugi plik, np. wymianę w handlu. Inne proporcje dostają rozmyte tło. Potem możesz dalej przycinać, dodać napisy i eksportować całość.</p>`;
     h+=`<div class="f row"><span class="grow lbl" style="margin:0">Pomiń początek dołączanego pliku (s)</span><input class="num" type="text" id="joinskip" value="0" style="width:70px!important"></div>`;
+    const jt=localStorage.kadrJoinTr||'slide',js=localStorage.kadrJoinSfx||'auto',o2=(arr,cur)=>arr.map(([k,n])=>`<option value="${k}" ${k===cur?'selected':''}>${n}</option>`).join('');
+    h+=`<div class="f row"><span class="grow lbl" style="margin:0">Przejście</span><select id="jointr" style="width:170px">${o2([['cut','Zwykłe cięcie'],['slide','Wjazd z boku'],['zoom','Zoom'],['flash','Błysk']],jt)}</select></div>`;
+    h+=`<div class="f row"><span class="grow lbl" style="margin:0">Dźwięk przejścia</span><select id="joinsfx" style="width:170px">${o2([['auto','Dopasowany'],['whoosh','Whoosh'],['hit','Uderzenie basu'],['ching','Ka-ching'],['none','Bez dźwięku']],js)}</select></div>`;
     h+=`<div class="row f"><button class="pri grow" data-act="pickjoin" ${busy()||!P.src?'disabled':''}>Dołącz klip na koniec</button>${P.undo_join?`<button class="quiet" data-act="unjoin" ${busy()?'disabled':''}>Cofnij dołączenie</button>`:''}</div>`;
   }else if(tab==='tytul'){const T=P.title;
     h+=`<h3>Tytuł na filmie</h3><div class="f"><textarea data-k="title.text" placeholder="Np. POV: you let your little brother play GTA 6">${esc(T.text)}</textarea><p class="note">Enter robi nową linię. Puste pole oznacza brak tytułu.</p></div>`;
@@ -407,6 +410,8 @@ $('pane').onchange=async e=>{const el=e.target;
     P._seq=(P._seq||0)+1;touch(['segs']);if(!txt.length)renderPane()}
   else if(el.id==='outdir'){await api('/api/settings',{out_dir:el.value.trim()});poll()}
   else if(el.id==='model')api('/api/settings',{model:el.value});
+  else if(el.id==='jointr')localStorage.kadrJoinTr=el.value;
+  else if(el.id==='joinsfx')localStorage.kadrJoinSfx=el.value;
   else if(el.dataset.act==='hitoggle'){P.caps.hi=el.checked?'#FFE600':'';touch(['caps']);renderPane()}};
 $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b)return;const d=b.dataset;
   if(d.seek){v.currentTime=+d.seek;return}
@@ -446,7 +451,8 @@ $('qrm0').onclick=()=>showQr(false);$('qrm1').onclick=()=>showQr(true);
 $('newf').onsubmit=async e=>{e.preventDefault();const u=$('url').value.trim();if(!u)return;const r=await api('/api/new',{url:u});if(r.ok){$('url').value='';pid=r.id;P=null;poll()}};
 $('pickv').onclick=()=>$('fvideo').click();
 async function upload(kind,file){toast('Wczytuję plik…');const q=new URLSearchParams({kind,name:file.name,id:P?P.id:''});
-  if(kind==='join')q.set('skip',parseFloat(($('joinskip')?.value||'0').replace(',','.'))||0);
+  if(kind==='join'){q.set('skip',parseFloat(($('joinskip')?.value||'0').replace(',','.'))||0);
+    q.set('trans',$('jointr')?.value||localStorage.kadrJoinTr||'slide');q.set('sfx',$('joinsfx')?.value||localStorage.kadrJoinSfx||'auto')}
   try{const r=await(await fetch('/api/upload?'+q,{method:'POST',body:file})).json();if(r.error){toast(r.error);return}if(kind==='video'){pid=r.id;P=null}poll()}catch(e){toast('Nie udało się wczytać pliku')}}
 $('fvideo').onchange=e=>{if(e.target.files[0])upload('video',e.target.files[0]);e.target.value=''};
 $('fjoin').onchange=async e=>{if(e.target.files[0]){await flush();upload('join',e.target.files[0])}e.target.value=''};
