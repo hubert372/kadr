@@ -348,6 +348,9 @@ function renderPane(){
     const J=P.joined,jt=(J&&J.trans)||localStorage.kadrJoinTr||'slide',js=(J&&J.sfx)||localStorage.kadrJoinSfx||'auto',o2=(arr,cur)=>arr.map(([k,n])=>`<option value="${k}" ${k===cur?'selected':''}>${n}</option>`).join('');
     h+=`<div class="f row"><span class="grow lbl" style="margin:0">Przejście</span><select id="jointr" style="width:170px" ${busy()?'disabled':''}>${o2([['cut','Zwykłe cięcie'],['slide','Wjazd z boku'],['zoom','Zoom'],['flash','Błysk']],jt)}</select></div>`;
     h+=`<div class="f row"><span class="grow lbl" style="margin:0">Dźwięk przejścia</span><select id="joinsfx" style="width:170px" ${busy()?'disabled':''}>${o2([['auto','Dopasowany'],['whoosh','Whoosh'],['hit','Uderzenie basu'],['ching','Ka-ching'],['none','Bez dźwięku']],js)}</select></div>`;
+    const jd=+((J&&J.dur)||localStorage.kadrJoinDur||.35),jv=+((J&&J.vol!=null)?J.vol:(localStorage.kadrJoinVol||.8));
+    h+=`<div class="f"><label>Długość przejścia<span id="joindurv">${jd.toFixed(2)} s</span></label><input type="range" id="joindur" min=".1" max="1.5" step=".05" value="${jd}" ${busy()?'disabled':''}></div>`;
+    h+=`<div class="f"><label>Głośność efektu<span id="joinvolv">${Math.round(jv*100)}%</span></label><input type="range" id="joinvol" min="0" max="2" step=".05" value="${jv}" ${busy()?'disabled':''}></div>`;
     if(J)h+=`<p class="note" style="margin:-4px 0 10px">Zmiana przejścia lub dźwięku od razu przebudowuje ostatnie dołączenie (kilkanaście sekund).</p>`;
     h+=`<div class="row f"><button class="pri grow" data-act="pickjoin" ${busy()||!P.src?'disabled':''}>Dołącz klip na koniec</button>${P.undo_join?`<button class="quiet" data-act="unjoin" ${busy()?'disabled':''}>Cofnij dołączenie</button>`:''}</div>`;
   }else if(tab==='tytul'){const T=P.title;
@@ -399,7 +402,7 @@ function renderPane(){
   const sel=pane.querySelector('[data-k=lang]');if(sel)sel.value=P.lang||'auto';const mo=$('model');if(mo)mo.value=S.settings.model||'small';
   bindCam();
 }
-$('pane').oninput=e=>{const el=e.target,k=el.dataset.k;if(!k)return;
+$('pane').oninput=e=>{const el=e.target,k=el.dataset.k;if(el.id==='joindur')$('joindurv').textContent=(+el.value).toFixed(2)+' s';if(el.id==='joinvol')$('joinvolv').textContent=Math.round(el.value*100)+'%';if(!k)return;
   let val=el.type==='checkbox'?el.checked:el.dataset.n!==undefined?+el.value:el.value;set(P,k,val);
   const o=$('pane').querySelector(`[data-o="${k}"]`);if(o){o.textContent=k.endsWith('size')||k.endsWith('words')?val:k.endsWith('zoom')?(+val).toFixed(2)+'×':pctf(val)}
   P._seq=(P._seq||0)+1;touch([k]);applyVol();$('exact').style.display='none';if(el.dataset.r!==undefined)renderPane()};
@@ -411,8 +414,9 @@ $('pane').onchange=async e=>{const el=e.target;
     P._seq=(P._seq||0)+1;touch(['segs']);if(!txt.length)renderPane()}
   else if(el.id==='outdir'){await api('/api/settings',{out_dir:el.value.trim()});poll()}
   else if(el.id==='model')api('/api/settings',{model:el.value});
-  else if(el.id==='jointr'||el.id==='joinsfx'){localStorage.kadrJoinTr=$('jointr').value;localStorage.kadrJoinSfx=$('joinsfx').value;
-    if(P.joined){await flush();const r=await api('/api/rejoin',{id:P.id,trans:$('jointr').value,sfx:$('joinsfx').value});if(r.ok){toast('Przebudowuję przejście…');poll()}}}
+  else if(['jointr','joinsfx','joindur','joinvol'].includes(el.id)){localStorage.kadrJoinTr=$('jointr').value;localStorage.kadrJoinSfx=$('joinsfx').value;
+    localStorage.kadrJoinDur=$('joindur').value;localStorage.kadrJoinVol=$('joinvol').value;
+    if(P.joined){await flush();const r=await api('/api/rejoin',{id:P.id,trans:$('jointr').value,sfx:$('joinsfx').value,dur:+$('joindur').value,vol:+$('joinvol').value});if(r.ok){toast('Przebudowuję przejście…');poll()}}}
   else if(el.dataset.act==='hitoggle'){P.caps.hi=el.checked?'#FFE600':'';touch(['caps']);renderPane()}};
 $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b)return;const d=b.dataset;
   if(d.seek){v.currentTime=+d.seek;return}
@@ -453,7 +457,8 @@ $('newf').onsubmit=async e=>{e.preventDefault();const u=$('url').value.trim();if
 $('pickv').onclick=()=>$('fvideo').click();
 async function upload(kind,file){toast('Wczytuję plik…');const q=new URLSearchParams({kind,name:file.name,id:P?P.id:''});
   if(kind==='join'){q.set('skip',parseFloat(($('joinskip')?.value||'0').replace(',','.'))||0);
-    q.set('trans',$('jointr')?.value||localStorage.kadrJoinTr||'slide');q.set('sfx',$('joinsfx')?.value||localStorage.kadrJoinSfx||'auto')}
+    q.set('trans',$('jointr')?.value||localStorage.kadrJoinTr||'slide');q.set('sfx',$('joinsfx')?.value||localStorage.kadrJoinSfx||'auto');
+    q.set('dur',$('joindur')?.value||localStorage.kadrJoinDur||.35);q.set('vol',$('joinvol')?.value||localStorage.kadrJoinVol||.8)}
   try{const r=await(await fetch('/api/upload?'+q,{method:'POST',body:file})).json();if(r.error){toast(r.error);return}if(kind==='video'){pid=r.id;P=null}poll()}catch(e){toast('Nie udało się wczytać pliku')}}
 $('fvideo').onchange=e=>{if(e.target.files[0])upload('video',e.target.files[0]);e.target.value=''};
 $('fjoin').onchange=async e=>{if(e.target.files[0]){await flush();upload('join',e.target.files[0])}e.target.value=''};

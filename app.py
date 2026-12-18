@@ -480,7 +480,7 @@ class App:
                 return None
         return f
 
-    def join(self, p, raw, skip, prog, trans="cut", sfx="auto"):
+    def join(self, p, raw, skip, prog, trans="cut", sfx="auto", tdur=0.35, vol=0.8):
         """Dokleja nowy plik na koniec obecnego fragmentu. Obie czesci sa zapisywane osobno,
         wiec przejscie i dzwiek mozna potem zmieniac bez dolaczania od nowa."""
         ts = int(time.time())
@@ -517,7 +517,7 @@ class App:
                     "-t", "%.3f" % d2] + enc + [str(fb)])
             self.ffmpeg(p["id"], cmd, d2, lambda pct, m="": prog(35 + pct * 0.2, m), "Przygotowuję dołączany klip")
             d1, d2 = probe(fa)["dur"], probe(fb)["dur"]
-            jn = {"a": str(fa), "b": str(fb), "d1": d1, "d2": d2, "trans": trans, "sfx": sfx, "cut": None}
+            jn = {"a": str(fa), "b": str(fb), "d1": d1, "d2": d2, "trans": trans, "sfx": sfx, "dur": tdur, "vol": vol, "cut": None}
             f, cut = self.render_join(p["id"], jn, lambda pct, m="": prog(55 + pct * 0.45, m))
             info = probe(f)
         except Exception:
@@ -544,7 +544,8 @@ class App:
         """Sklada dwie zapisane czesci z wybranym przejsciem i dzwiekiem. Zwraca (plik, moment przejscia)."""
         d1, d2, trans, sfx = jn["d1"], jn["d2"], jn.get("trans") or "cut", jn.get("sfx") or "auto"
         xf = {"slide": "slideleft", "zoom": "zoomin", "flash": "fadewhite"}.get(trans)
-        T = 0.35 if trans != "flash" else 0.3
+        T = clamp(jn.get("dur") or 0.35, 0.1, 1.5)
+        vol = clamp(0.8 if jn.get("vol") is None else jn.get("vol"), 0, 2)
         fc = ["[0:v]settb=AVTB[x0]", "[1:v]settb=AVTB[x1]"]
         if xf and d1 > T + 0.2 and d2 > T + 0.2:
             cut = d1 - T   # moment przejscia w gotowym pliku
@@ -557,12 +558,12 @@ class App:
             sfx = {"slide": "whoosh", "zoom": "whoosh", "flash": "hit"}.get(trans, "none")
         sf = self.sfx_file(sfx)
         inputs = ["-i", jn["a"], "-i", jn["b"]]
-        if sf:
+        if sf and vol > 0:
             # whoosh zaczyna sie chwile przed przejsciem, uderzenie i ka-ching na jego srodku
-            at = max(0.0, cut - (0.2 if sfx == "whoosh" else 0.0) + (T / 2 if sfx != "whoosh" and xf else 0.0))
+            at = max(0.0, cut - (min(0.2, T * 0.6) if sfx == "whoosh" else 0.0) + (T / 2 if sfx != "whoosh" and xf else 0.0))
             inputs += ["-i", str(sf)]
-            fc.append("[2:a]volume=0.8,adelay=%d|%d[sx];[am][sx]amix=inputs=2:duration=first:dropout_transition=0:"
-                      "normalize=0[a]" % (at * 1000, at * 1000))
+            fc.append("[2:a]volume=%.2f,adelay=%d|%d[sx];[am][sx]amix=inputs=2:duration=first:dropout_transition=0:"
+                      "normalize=0[a]" % (vol, at * 1000, at * 1000))
         else:
             fc.append("[am]anull[a]")
         f = SRC / ("%s_j%d.mp4" % (pid, int(time.time() * 1000)))
@@ -573,12 +574,12 @@ class App:
         self.ffmpeg(pid, cmd, d1 + d2, prog, "Składam przejście")
         return f, round(cut, 3)
 
-    def rejoin(self, p, trans, sfx, prog):
+    def rejoin(self, p, trans, sfx, tdur, vol, prog):
         """Zmienia przejscie lub dzwiek ostatniego dolaczenia: sklada czesci od nowa i podmienia zrodlo."""
         jn = json.loads(json.dumps(p.get("joined") or {}))
         if not jn or not Path(jn.get("a", "")).is_file() or not Path(jn.get("b", "")).is_file():
             raise RuntimeError("Brak zapisanych części – dołącz klip jeszcze raz")
-        jn["trans"], jn["sfx"] = trans, sfx
+        jn["trans"], jn["sfx"], jn["dur"], jn["vol"] = trans, sfx, tdur, vol
         f, cut = self.render_join(p["id"], jn, prog)
         info = probe(f)
         with self.lock:
@@ -758,7 +759,8 @@ class App:
         if path == "/api/rejoin":
             trans = d.get("trans") if d.get("trans") in ("cut", "slide", "zoom", "flash") else "cut"
             sfx = d.get("sfx") if d.get("sfx") in ("auto", "none", "whoosh", "hit", "ching") else "auto"
-            return self.job(pid, "join", lambda prog: self.rejoin(p, trans, sfx, prog))
+            tdur, vol = clamp(d.get("dur", 0.35), 0.1, 1.5), clamp(d.get("vol", 0.8), 0, 2)
+            return self.job(pid, "join", lambda prog: self.rejoin(p, trans, sfx, tdur, vol, prog))
         if path == "/api/transcribe":
             return self.job(pid, "transcribe", lambda prog: self.transcribe(p, prog))
         if path == "/api/export":
@@ -831,7 +833,8 @@ class App:
             pid = p["id"]
             trans = q.get("trans") if q.get("trans") in ("cut", "slide", "zoom", "flash") else "cut"
             sfx = q.get("sfx") if q.get("sfx") in ("auto", "none", "whoosh", "hit", "ching") else "auto"
-            return self.job(pid, "join", lambda prog: self.join(p, dst, q.get("skip"), prog, trans, sfx)) | {"id": pid}
+            tdur, vol = clamp(q.get("dur", 0.35), 0.1, 1.5), clamp(q.get("vol", 0.8), 0, 2)
+            return self.job(pid, "join", lambda prog: self.join(p, dst, q.get("skip"), prog, trans, sfx, tdur, vol)) | {"id": pid}
         with self.lock:
             if kind == "video":
                 self.projects.insert(0, p)
