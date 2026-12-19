@@ -55,7 +55,9 @@ TITLE_STYLES = {
     "clean": {"name": "Czysty", "font": "Poppins ExtraBold", "size": 70, "upper": False, "color": "#FFFFFF",
               "outline": "#000000", "ow": 7, "shadow": 0, "box": False},
 }
-EDITABLE = ("name", "in", "out", "layout", "title", "caps", "segs", "overlay", "music", "src_vol", "fade", "lang")
+EDITABLE = ("name", "in", "out", "layout", "title", "caps", "segs", "overlay", "music", "src_vol", "fade", "lang", "texts")
+TRANS = ("cut", "slide", "zoom", "flash")
+SFX = ("auto", "none", "whoosh", "hit", "ching")
 TEMPLATE_KEYS = ("layout", "title", "caps", "overlay", "music", "src_vol", "fade")
 
 
@@ -89,6 +91,7 @@ def new_project():
         "overlay": {"file": "", "on": True, "x": 0.0, "y": 0.0, "w": 1.0},
         "music": {"file": "", "name": "", "vol": 0.25, "on": True},
         "src_vol": 1.0, "fade": False, "outputs": [],
+        "clips": [], "media": [], "minfo": {}, "texts": [], "tl_sig": None,
     }
 
 
@@ -148,8 +151,12 @@ def build_ass(p, shift=0.0):
          "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
          "MarginR, MarginV, Encoding",
          style_line("Cap", cs, int(clamp(c.get("size"), 20, 220)), c.get("color") or cs["color"]),
-         style_line("Title", ts, int(clamp(t.get("size"), 20, 220)), t.get("color") or ts["color"]),
-         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+         style_line("Title", ts, int(clamp(t.get("size"), 20, 220)), t.get("color") or ts["color"])]
+    texts = [x for x in (p.get("texts") or []) if (x.get("text") or "").strip()]
+    for i, x in enumerate(texts):
+        xs = TITLE_STYLES.get(x.get("style"), TITLE_STYLES["bold"])
+        L.append(style_line("Tx%d" % i, xs, int(clamp(x.get("size"), 20, 220)), x.get("color") or xs["color"]))
+    L += ["", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
 
     def ev(s, e, style, text):
         s, e = s - shift, e - shift
@@ -163,6 +170,13 @@ def build_ass(p, shift=0.0):
         txt = txt.upper() if t.get("upper") else txt
         fad = "" if secs <= 0 else "\\fad(0,200)"
         ev(0, end, "Title", "{\\an5\\pos(%d,%d)%s}%s" % (W // 2, int(clamp(t.get("y"), 0, 1) * H), fad, ass_esc(txt)))
+
+    for i, x in enumerate(texts):
+        s0, e0 = clamp(x.get("s"), 0, D), clamp(x.get("e"), 0, D)
+        if e0 - s0 >= 0.05:
+            tx = x["text"].strip()
+            tx = tx.upper() if x.get("upper", True) else tx
+            ev(s0, e0, "Tx%d" % i, "{\\an5\\pos(%d,%d)\\fad(120,120)}%s" % (W // 2, int(clamp(x.get("y"), 0, 1) * H), ass_esc(tx)))
 
     if c.get("on"):
         words = []
@@ -413,7 +427,8 @@ class App:
     def attach(self, p, path, name=None):
         info = probe(path)
         with self.lock:
-            p.update(src=str(path), dur=info["dur"], w=info["w"], h=info["h"], audio=info["audio"])
+            p.update(src=str(path), dur=info["dur"], w=info["w"], h=info["h"], audio=info["audio"],
+                     clips=[], media=[], minfo={}, tl_sig=None)
             if name:
                 p["name"] = name[:120]
             p["in"], p["out"] = 0.0, round(min(30.0, info["dur"]), 2)
@@ -480,136 +495,275 @@ class App:
                 return None
         return f
 
-    def join(self, p, raw, skip, prog, trans="cut", sfx="auto", tdur=0.35, vol=0.8):
-        """Dokleja nowy plik na koniec obecnego fragmentu. Obie czesci sa zapisywane osobno,
-        wiec przejscie i dzwiek mozna potem zmieniac bez dolaczania od nowa."""
-        ts = int(time.time())
-        fa, fb = SRC / ("%s_ja%d.mp4" % (p["id"], ts)), SRC / ("%s_jb%d.mp4" % (p["id"], ts))
+    # --- montaz: os czasu z kawalkami (dzielenie, usuwanie, kolejnosc, predkosc, glosnosc, przejscia)
+    @staticmethod
+    def tl_plan(clips):
+        """Polozenie kawalkow w gotowym montazu. Ta sama logika jest w panelu (planTl)."""
+        out, acc = [], 0.0
+        for i, c in enumerate(clips):
+            d = max(0.05, (c["out"] - c["in"]) / c["speed"])
+            T, xf = 0.0, False
+            tr = c.get("tr") or {}
+            if i and tr.get("type") in ("slide", "zoom", "flash"):
+                T = clamp(tr.get("dur"), 0.1, 1.5)
+                prev = out[-1]
+                if d > T + 0.2 and prev["len"] - prev["T"] > T + 0.2:
+                    xf = True
+                else:
+                    T = 0.0
+            start = acc - T
+            out.append({"start": start, "len": d, "T": T, "xf": xf})
+            acc = start + d
+        return out, acc
+
+    @staticmethod
+    def eff_sfx(tr, xf):
+        s = tr.get("sfx") or "auto"
+        if s == "auto":
+            s = {"slide": "whoosh", "zoom": "whoosh", "flash": "hit"}.get(tr.get("type"), "none") if xf else "none"
+        return s if tr.get("vol", 0.8) > 0 else "none"
+
+    def tl_sig(self, clips):
+        """Podpis tego, co naprawde widac i slychac: kawalki pociete bez przejscia skladaja sie z powrotem w jeden."""
+        plan, _ = self.tl_plan(clips)
+        m = []
+        for i, c in enumerate(clips):
+            tr = c.get("tr") or {}
+            key = [c["file"], round(c["speed"], 3), round(c["vol"], 3), bool(c["mute"])]
+            plain = i == 0 or (not plan[i]["xf"] and self.eff_sfx(tr, False) == "none")
+            if i and plain and m and m[-1][0] == key and abs(m[-1][2] - c["in"]) < 0.01:
+                m[-1][2] = c["out"]
+                continue
+            t = None if plain else [tr.get("type"), round(plan[i]["T"], 2), self.eff_sfx(tr, plan[i]["xf"]), round(tr.get("vol", 0.8), 2)]
+            m.append([key, c["in"], c["out"], t])
+        return json.dumps([[k, round(a, 2), round(b, 2), t] for k, a, b, t in m])
+
+    def cur_layout(self, p):
+        if p.get("clips") and p.get("tl_sig"):
+            return p["clips"], self.tl_plan(p["clips"])[0]
+        d = float(p.get("dur") or 0)
+        return [{"file": p["src"], "in": 0.0, "out": d, "speed": 1.0}], [{"start": 0.0, "len": d, "T": 0.0, "xf": False}]
+
+    @staticmethod
+    def remap(old, new, t):
+        oc, op = old
+        f = st = None
+        for i, c in enumerate(oc):
+            nxt = op[i + 1]["T"] if i + 1 < len(op) else 0.0
+            if t < op[i]["start"] + op[i]["len"] - nxt or i == len(oc) - 1:
+                f, st = c["file"], c["in"] + max(0.0, t - op[i]["start"]) * c["speed"]
+                break
+        if f is None:
+            return None
+        nc, npl = new
+        for i, c in enumerate(nc):
+            if c["file"] == f and c["in"] - 0.01 <= st < c["out"]:
+                return npl[i]["start"] + (st - c["in"]) / c["speed"]
+        return None
+
+    def remap_all(self, p, old, new, old_in):
+        """Przenosi napisy z mowy i teksty na ekranie na nowy uklad kawalkow."""
+        words = []
+        for sg in p.get("segs") or []:
+            for w in sg.get("words") or []:
+                s0 = self.remap(old, new, w["s"])
+                if s0 is None:
+                    continue
+                e0 = self.remap(old, new, max(w["s"], w["e"] - 0.001))
+                if e0 is None or e0 < s0:
+                    e0 = s0 + max(0.05, w["e"] - w["s"])
+                words.append(dict(w, s=round(s0, 2), e=round(e0, 2)))
+        words.sort(key=lambda w: w["s"])
+        segs, cur = [], []
+        for w in words:
+            if cur and (w["s"] - cur[-1]["e"] > 1.0 or len(cur) >= 14 or re.search(r"[.!?…]$", cur[-1]["t"])):
+                segs.append({"s": cur[0]["s"], "e": cur[-1]["e"], "words": cur})
+                cur = []
+            cur.append(w)
+        if cur:
+            segs.append({"s": cur[0]["s"], "e": cur[-1]["e"], "words": cur})
+        texts = []
+        for x in p.get("texts") or []:
+            s0 = self.remap(old, new, old_in + float(x.get("s") or 0))
+            ln = max(0.2, float(x.get("e") or 0) - float(x.get("s") or 0))
+            if s0 is not None:
+                x = dict(x, s=round(s0, 2), e=round(s0 + ln, 2))
+            texts.append(x)
+        return segs, texts
+
+    def timeline(self, p, d):
+        cur = self.jobs.get(p["id"])
+        if cur and not cur.get("done") and not cur.get("error"):
+            return {"error": "Poczekaj, aż skończy się bieżące zadanie"}
+        if not p.get("src"):
+            return {"error": "Najpierw wczytaj film"}
+        with self.lock:
+            if not p.get("media"):
+                p["media"], p["minfo"] = [p["src"]], {p["src"]: probe(p["src"])}
+        clips = []
+        for c in d.get("clips") or []:
+            f = c.get("file")
+            if f not in p["media"]:
+                return {"error": "Nieznany plik w montażu"}
+            fd = float((p["minfo"].get(f) or {}).get("dur") or 0)
+            a = clamp(c.get("in"), 0, max(0.0, fd - 0.1))
+            b = clamp(c.get("out"), a + 0.1, fd)
+            tr = c.get("tr") or {}
+            clips.append({
+                "id": re.sub(r"\W", "", str(c.get("id") or ""))[:12] or uuid.uuid4().hex[:8], "file": f,
+                "name": str(c.get("name") or "")[:80], "in": round(a, 3), "out": round(b, 3),
+                "speed": clamp(c.get("speed", 1), 0.25, 4), "vol": clamp(c.get("vol", 1), 0, 2), "mute": bool(c.get("mute")),
+                "tr": {"type": tr.get("type") if tr.get("type") in TRANS else "cut",
+                       "dur": round(clamp(tr.get("dur", 0.35), 0.1, 1.5), 2),
+                       "sfx": tr.get("sfx") if tr.get("sfx") in SFX else "auto",
+                       "vol": round(clamp(tr.get("vol", 0.8), 0, 2), 2)}})
+        if not clips:
+            if not d.get("reset"):
+                return {"error": "Musi zostać co najmniej jeden kawałek"}
+            return self.reset_tl(p, d)
+        sig = self.tl_sig(clips)
+        if sig == p.get("tl_sig") and Path(p["src"]).is_file():
+            with self.lock:
+                p["clips"] = clips   # np. samo dzielenie: obraz sie nie zmienia, nie trzeba skladac
+            self.save()
+            return {"ok": True, "rebuild": False}
+        r = self.job(p["id"], "montage", lambda prog: self.build_tl(p, clips, sig, prog))
+        return dict(r, rebuild=True)
+
+    def reset_tl(self, p, d):
+        orig = p["media"][0]
+        info = p["minfo"][orig]
+        new = ([{"file": orig, "in": 0.0, "out": info["dur"], "speed": 1.0}],
+               [{"start": 0.0, "len": info["dur"], "T": 0.0, "xf": False}])
+        with self.lock:
+            old_src = p["src"]
+            segs, texts = self.remap_all(p, self.cur_layout(p), new, float(p["in"]))
+            a = clamp(d.get("in", 0), 0, max(0.0, info["dur"] - 0.2))
+            b = clamp(d.get("out", info["dur"]), a + 0.2, info["dur"])
+            p.update(src=orig, dur=info["dur"], w=info["w"], h=info["h"], audio=info["audio"], clips=[], tl_sig=None,
+                     segs=segs, texts=[dict(x, s=round(x["s"] - a, 2), e=round(x["e"] - a, 2)) for x in texts],
+                     tr=[segs[0]["s"], segs[-1]["e"]] if segs else None)
+            p["in"], p["out"] = round(a, 2), round(b, 2)
+            p["srv"] += 1
+        self.drop_montage(p, old_src)
+        self.save()
+        return {"ok": True, "rebuild": False}
+
+    def drop_montage(self, p, f):
+        if f and f != p["src"] and f not in (p.get("media") or []) and Path(f).name.startswith(p["id"] + "_t"):
+            Path(f).unlink(missing_ok=True)
+
+    def build_tl(self, p, clips, sig, prog):
+        info0 = p["minfo"][p["media"][0]]   # proporcje zawsze z pierwszego wczytanego filmu
+        w0, h0 = even(info0["w"]), even(info0["h"])
+        plan, total = self.tl_plan(clips)
+        norm = ",fps=30,format=yuv420p,setsar=1,settb=AVTB"
+
+        def atempo(sp):
+            parts = []
+            while sp > 2.0:
+                parts.append("atempo=2.0")
+                sp /= 2.0
+            while sp < 0.5:
+                parts.append("atempo=0.5")
+                sp /= 0.5
+            if abs(sp - 1) > 1e-3:
+                parts.append("atempo=%.4f" % sp)
+            return "".join("," + x for x in parts)
+
+        cmd, fc = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"], []
+        for i, c in enumerate(clips):
+            info = p["minfo"][c["file"]]
+            cmd += ["-ss", "%.3f" % c["in"], "-t", "%.3f" % (c["out"] - c["in"]), "-i", c["file"]]
+            pts = "setpts=(PTS-STARTPTS)/%.4f" % c["speed"]
+            if abs(info["w"] / info["h"] - w0 / h0) < 0.02:
+                fc.append("[%d:v]scale=%d:%d,%s%s[v%d]" % (i, w0, h0, pts, norm, i))
+            else:   # inne proporcje: caly obraz na rozmytej kopii
+                fc.append("[%d:v]split[jb%d][jf%d];[jb%d]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                          "boxblur=20:2,eq=brightness=-0.12[jg%d];[jf%d]scale=%d:%d:force_original_aspect_ratio=decrease[jh%d];"
+                          "[jg%d][jh%d]overlay=(W-w)/2:(H-h)/2,%s%s[v%d]"
+                          % (i, i, i, i, w0, h0, w0, h0, i, i, w0, h0, i, i, i, pts, norm, i))
+            L = plan[i]["len"]
+            if info.get("audio") and not c["mute"] and c["vol"] > 0:
+                fc.append("[%d:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS%s,volume=%.2f,"
+                          "apad,atrim=0:%.3f[a%d]" % (i, atempo(c["speed"]), c["vol"], L, i))
+            else:
+                fc.append("anullsrc=r=48000:cl=stereo,atrim=0:%.3f[a%d]" % (L, i))
+        n, cv, ca, sx = len(clips), "v0", "a0", []
+        for i in range(1, n):
+            pl, tr = plan[i], clips[i]["tr"]
+            if pl["xf"]:
+                xf = {"slide": "slideleft", "zoom": "zoomin", "flash": "fadewhite"}[tr["type"]]
+                fc.append("[%s][v%d]xfade=transition=%s:duration=%.3f:offset=%.3f[xv%d]" % (cv, i, xf, pl["T"], pl["start"], i))
+                fc.append("[%s][a%d]acrossfade=d=%.3f[xa%d]" % (ca, i, pl["T"], i))
+            else:
+                fc.append("[%s][%s][v%d][a%d]concat=n=2:v=1:a=1[xv%d][xa%d]" % (cv, ca, i, i, i, i))
+            cv, ca = "xv%d" % i, "xa%d" % i
+            name = self.eff_sfx(tr, pl["xf"])
+            sf = self.sfx_file(name) if name != "none" else None
+            if sf:
+                T = pl["T"]
+                at = pl["start"] - (min(0.2, T * 0.6) if pl["xf"] else 0.15) if name == "whoosh" else pl["start"] + T / 2
+                at = max(0.0, at)
+                cmd += ["-i", str(sf)]
+                fc.append("[%d:a]volume=%.2f,adelay=%d|%d[s%d]" % (n + len(sx), tr["vol"], at * 1000, at * 1000, len(sx)))
+                sx.append("[s%d]" % len(sx))
+        if sx:
+            fc.append("[%s]%samix=inputs=%d:duration=first:dropout_transition=0:normalize=0[a]" % (ca, "".join(sx), len(sx) + 1))
+        else:
+            fc.append("[%s]anull[a]" % ca)
+        f = SRC / ("%s_t%d.mp4" % (p["id"], int(time.time() * 1000)))
+        cmd += ["-filter_complex", ";".join(fc), "-map", "[%s]" % cv, "-map", "[a]", "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "17", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                "-progress", "pipe:1", "-nostats", str(f)]
         try:
-            if not p.get("src") or not Path(p["src"]).is_file():
-                raise RuntimeError("Projekt nie ma jeszcze filmu, do którego można coś dołączyć")
-            prog(2, "Sprawdzam dołączany plik")
-            add = probe(raw)
-            a, b = float(p["in"]), float(p["out"])
-            d1 = max(0.2, b - a)
-            skip = clamp(skip, 0, max(0, add["dur"] - 0.5))
-            d2 = max(0.2, add["dur"] - skip)
-            w0, h0 = even(p["w"]), even(p["h"])
-            norm = ",setsar=1,fps=30,format=yuv420p"
-            enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-c:a", "aac", "-b:a", "192k",
-                   "-ar", "48000", "-ac", "2", "-progress", "pipe:1", "-nostats"]
-            silent = lambda has, d: [] if has else ["-f", "lavfi", "-t", "%.3f" % d, "-i", "anullsrc=r=48000:cl=stereo"]
-            vf_a = "scale=%d:%d%s" % (w0, h0, norm)
-            cmd = (["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", "%.3f" % a, "-t", "%.3f" % d1,
-                    "-i", p["src"]] + silent(p.get("audio"), d1) +
-                   ["-filter_complex", "[0:v]%s[v]" % vf_a, "-map", "[v]", "-map", "0:a:0" if p.get("audio") else "1:a",
-                    "-t", "%.3f" % d1] + enc + [str(fa)])
-            self.ffmpeg(p["id"], cmd, d1, lambda pct, m="": prog(5 + pct * 0.3, m), "Przygotowuję pierwszą część")
-            if abs(add["w"] / add["h"] - w0 / h0) < 0.02:
-                vf_b = "[0:v]scale=%d:%d%s[v]" % (w0, h0, norm)
-            else:   # inne proporcje: caly obraz na rozmytej kopii, jak w ukladzie "Rozmyte tlo"
-                vf_b = ("[0:v]split[jb][jf];[jb]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-                        "boxblur=20:2,eq=brightness=-0.12[jbg];[jf]scale=%d:%d:force_original_aspect_ratio=decrease[jfg];"
-                        "[jbg][jfg]overlay=(W-w)/2:(H-h)/2%s[v]" % (w0, h0, w0, h0, w0, h0, norm))
-            cmd = (["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", "%.3f" % skip, "-i", str(raw)] +
-                   silent(add["audio"], d2) +
-                   ["-filter_complex", vf_b, "-map", "[v]", "-map", "0:a:0" if add["audio"] else "1:a",
-                    "-t", "%.3f" % d2] + enc + [str(fb)])
-            self.ffmpeg(p["id"], cmd, d2, lambda pct, m="": prog(35 + pct * 0.2, m), "Przygotowuję dołączany klip")
-            d1, d2 = probe(fa)["dur"], probe(fb)["dur"]
-            jn = {"a": str(fa), "b": str(fb), "d1": d1, "d2": d2, "trans": trans, "sfx": sfx, "dur": tdur, "vol": vol, "cut": None}
-            f, cut = self.render_join(p["id"], jn, lambda pct, m="": prog(55 + pct * 0.45, m))
+            self.ffmpeg(p["id"], cmd, total, prog, "Składam montaż")
             info = probe(f)
         except Exception:
-            fa.unlink(missing_ok=True)
-            fb.unlink(missing_ok=True)
+            f.unlink(missing_ok=True)
             raise
-        finally:
-            Path(raw).unlink(missing_ok=True)
         with self.lock:
-            p["undo_join"] = {k: json.loads(json.dumps(p.get(k))) for k in
-                              ("src", "dur", "w", "h", "audio", "in", "out", "segs", "tr", "joined")}
-            segs = []
-            for s in p.get("segs") or []:   # napisy z pierwszej czesci przesuwaja sie razem z nia
-                ws = [dict(w, s=round(w["s"] - a, 2), e=round(w["e"] - a, 2)) for w in s["words"] if w["s"] >= a and w["e"] <= b]
-                if ws:
-                    segs.append({"s": ws[0]["s"], "e": ws[-1]["e"], "words": ws})
-            jn["cut"] = cut
-            p.update(src=str(f), dur=info["dur"], w=info["w"], h=info["h"], audio=True, segs=segs,
-                     tr=[0.0, round(d1, 2)] if segs else None, joined=jn)
+            old_src = p["src"]
+            segs, texts = self.remap_all(p, self.cur_layout(p), (clips, plan), float(p["in"]))
+            p.update(src=str(f), dur=info["dur"], w=info["w"], h=info["h"], audio=True, clips=clips, tl_sig=sig,
+                     segs=segs, texts=texts, tr=[0.0, round(info["dur"], 2)] if segs else None)
             p["in"], p["out"] = 0.0, round(info["dur"], 2)
-        return "Dołączono klip (%.1f s), razem %.1f s" % (d2, info["dur"])
+        self.drop_montage(p, old_src)
+        return "Montaż gotowy (%.1f s)" % info["dur"]
 
-    def render_join(self, pid, jn, prog):
-        """Sklada dwie zapisane czesci z wybranym przejsciem i dzwiekiem. Zwraca (plik, moment przejscia)."""
-        d1, d2, trans, sfx = jn["d1"], jn["d2"], jn.get("trans") or "cut", jn.get("sfx") or "auto"
-        xf = {"slide": "slideleft", "zoom": "zoomin", "flash": "fadewhite"}.get(trans)
-        T = clamp(jn.get("dur") or 0.35, 0.1, 1.5)
-        vol = clamp(0.8 if jn.get("vol") is None else jn.get("vol"), 0, 2)
-        fc = ["[0:v]settb=AVTB[x0]", "[1:v]settb=AVTB[x1]"]
-        if xf and d1 > T + 0.2 and d2 > T + 0.2:
-            cut = d1 - T   # moment przejscia w gotowym pliku
-            fc.append("[x0][x1]xfade=transition=%s:duration=%.2f:offset=%.3f[v]" % (xf, T, cut))
-            fc.append("[0:a][1:a]acrossfade=d=%.2f[am]" % T)
-        else:
-            cut, xf = d1, None
-            fc.append("[x0][0:a][x1][1:a]concat=n=2:v=1:a=1[v][am]")
-        if sfx == "auto":
-            sfx = {"slide": "whoosh", "zoom": "whoosh", "flash": "hit"}.get(trans, "none")
-        sf = self.sfx_file(sfx)
-        inputs = ["-i", jn["a"], "-i", jn["b"]]
-        if sf and vol > 0:
-            # whoosh zaczyna sie chwile przed przejsciem, uderzenie i ka-ching na jego srodku
-            at = max(0.0, cut - (min(0.2, T * 0.6) if sfx == "whoosh" else 0.0) + (T / 2 if sfx != "whoosh" and xf else 0.0))
-            inputs += ["-i", str(sf)]
-            fc.append("[2:a]volume=%.2f,adelay=%d|%d[sx];[am][sx]amix=inputs=2:duration=first:dropout_transition=0:"
-                      "normalize=0[a]" % (vol, at * 1000, at * 1000))
-        else:
-            fc.append("[am]anull[a]")
-        f = SRC / ("%s_j%d.mp4" % (pid, int(time.time() * 1000)))
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs + [
-               "-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
-               "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-               "-progress", "pipe:1", "-nostats", str(f)]
-        self.ffmpeg(pid, cmd, d1 + d2, prog, "Składam przejście")
-        return f, round(cut, 3)
-
-    def rejoin(self, p, trans, sfx, tdur, vol, prog):
-        """Zmienia przejscie lub dzwiek ostatniego dolaczenia: sklada czesci od nowa i podmienia zrodlo."""
-        jn = json.loads(json.dumps(p.get("joined") or {}))
-        if not jn or not Path(jn.get("a", "")).is_file() or not Path(jn.get("b", "")).is_file():
-            raise RuntimeError("Brak zapisanych części – dołącz klip jeszcze raz")
-        jn["trans"], jn["sfx"], jn["dur"], jn["vol"] = trans, sfx, tdur, vol
-        f, cut = self.render_join(p["id"], jn, prog)
-        info = probe(f)
+    def add_media(self, p, dst, name):
+        try:
+            info = probe(dst)
+        except Exception as e:
+            dst.unlink(missing_ok=True)
+            return {"error": "Nie udało się odczytać pliku: " + str(e)[:200]}
         with self.lock:
-            old_src, old_cut, old_dur = p["src"], (p.get("joined") or {}).get("cut") or cut, p["dur"]
-            shift = cut - old_cut
-            for s in p.get("segs") or []:   # napisy z drugiej czesci przesuwaja sie razem z przejsciem
-                for w in s["words"]:
-                    if w["s"] >= old_cut:
-                        w["s"], w["e"] = round(w["s"] + shift, 2), round(w["e"] + shift, 2)
-                s["s"], s["e"] = s["words"][0]["s"], s["words"][-1]["e"]
-            jn["cut"] = cut
-            at_end = p["out"] >= old_dur - 0.05
-            p.update(src=str(f), dur=info["dur"], joined=jn)
-            p["out"] = round(info["dur"], 2) if at_end else min(p["out"], round(info["dur"], 2))
-            p["in"] = min(p["in"], max(0, p["out"] - 0.2))
-            keep = {(p.get("undo_join") or {}).get("src")}
-        if old_src not in keep and old_src != str(f):
-            Path(old_src).unlink(missing_ok=True)
-        return "Zmieniono przejście"
-
-    def unjoin(self, p):
-        u = p.get("undo_join")
-        if not u or not Path(u.get("src") or "").is_file():
-            return {"error": "Nie ma czego cofnąć"}
-        with self.lock:
-            p.update(u)
-            p["undo_join"] = None
-            p["srv"] += 1
+            if not p.get("media"):
+                p["media"], p["minfo"] = [p["src"]], {p["src"]: probe(p["src"])}
+            p["media"].append(str(dst))
+            p["minfo"][str(dst)] = info
         self.save()
-        return {"ok": True}
+        return {"ok": True, "file": str(dst), "name": Path(name).stem[:80], "dur": info["dur"],
+                "w": info["w"], "h": info["h"], "audio": info["audio"]}
+
+    def thumb(self, pid, m, a, b):
+        p = self.get(pid)
+        try:
+            f = p["src"] if m == "src" else p["media"][int(m)]
+            a, b = float(a), float(b)
+        except Exception:
+            return None
+        if b - a < 0.05 or not Path(f).is_file():
+            return None
+        key = "th_%s_%d_%d.jpg" % (re.sub(r"\W", "", Path(f).stem)[-24:], int(a * 100), int(b * 100))
+        out = TMP / key
+        if not out.is_file():
+            r = run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", "%.3f" % a, "-t", "%.3f" % (b - a),
+                     "-i", f, "-vf", "fps=%.4f,scale=-2:56,tile=6x1" % (6.0 / (b - a)), "-frames:v", "1", "-q:v", "6",
+                     str(out)], timeout=60)
+            if r.returncode or not out.is_file():
+                return None
+        return out
 
     def ffmpeg(self, pid, cmd, dur, prog, msg):
         pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -752,15 +906,8 @@ class App:
                     p["srv"] += 1
             self.save()
             return {"ok": True}
-        if path == "/api/unjoin":
-            if (self.jobs.get(pid) or {}).get("kind") and not self.jobs[pid].get("done") and not self.jobs[pid].get("error"):
-                return {"error": "Poczekaj, aż skończy się bieżące zadanie"}
-            return self.unjoin(p)
-        if path == "/api/rejoin":
-            trans = d.get("trans") if d.get("trans") in ("cut", "slide", "zoom", "flash") else "cut"
-            sfx = d.get("sfx") if d.get("sfx") in ("auto", "none", "whoosh", "hit", "ching") else "auto"
-            tdur, vol = clamp(d.get("dur", 0.35), 0.1, 1.5), clamp(d.get("vol", 0.8), 0, 2)
-            return self.job(pid, "join", lambda prog: self.rejoin(p, trans, sfx, tdur, vol, prog))
+        if path == "/api/timeline":
+            return self.timeline(p, d)
         if path == "/api/transcribe":
             return self.job(pid, "transcribe", lambda prog: self.transcribe(p, prog))
         if path == "/api/export":
@@ -801,17 +948,14 @@ class App:
         ext = Path(name).suffix.lower()
         ok = {"overlay": (".png", ".webp", ".jpg", ".jpeg"), "music": (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"),
               "video": (".mp4", ".mov", ".mkv", ".webm", ".ts", ".avi", ".m4v")}
-        ok["join"] = ok["video"]
+        ok["media"] = ok["video"]
         if kind not in ok or ext not in ok[kind]:
             return {"error": "Ten typ pliku nie jest obsługiwany: " + ext}
-        if kind == "join":
+        if kind == "media":
             p = self.get(q.get("id"))
             if not p or not p.get("src"):
                 return {"error": "Najpierw wczytaj film, do którego chcesz coś dołączyć"}
-            cur = self.jobs.get(p["id"])
-            if cur and not cur.get("done") and not cur.get("error"):
-                return {"error": "Ten projekt ma już zadanie w toku"}
-            dst = TMP / ("join_" + uuid.uuid4().hex[:10] + ext)
+            dst = SRC / ("%s_m%s%s" % (p["id"], uuid.uuid4().hex[:8], ext))
         elif kind == "video":
             p = new_project()
             p["name"] = "Wczytywanie…"
@@ -829,12 +973,8 @@ class App:
                     break
                 fh.write(chunk)
                 left -= len(chunk)
-        if kind == "join":
-            pid = p["id"]
-            trans = q.get("trans") if q.get("trans") in ("cut", "slide", "zoom", "flash") else "cut"
-            sfx = q.get("sfx") if q.get("sfx") in ("auto", "none", "whoosh", "hit", "ching") else "auto"
-            tdur, vol = clamp(q.get("dur", 0.35), 0.1, 1.5), clamp(q.get("vol", 0.8), 0, 2)
-            return self.job(pid, "join", lambda prog: self.join(p, dst, q.get("skip"), prog, trans, sfx, tdur, vol)) | {"id": pid}
+        if kind == "media":
+            return self.add_media(p, dst, name)
         with self.lock:
             if kind == "video":
                 self.projects.insert(0, p)
@@ -1068,6 +1208,11 @@ class Handler(BaseHTTPRequestHandler):
             if f:
                 return self._send(200, f.read_bytes(), "image/jpeg")
             return self._send(500, {"error": "Nie udało się wygenerować klatki"})
+        if path == "/api/thumb":
+            f = self.app.thumb(q.get("id"), q.get("m"), q.get("a"), q.get("b"))
+            if f:
+                return self._send(200, f.read_bytes(), "image/jpeg")
+            return self._send(404, {"error": "brak miniatury"})
         m = re.fullmatch(r"/media/(src|asset|out|font)/([\w.\- %]+)", path)
         if m:
             kind, name = m.group(1), os.path.basename(urllib.parse.unquote(m.group(2)))
