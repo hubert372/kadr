@@ -55,7 +55,7 @@ TITLE_STYLES = {
     "clean": {"name": "Czysty", "font": "Poppins ExtraBold", "size": 70, "upper": False, "color": "#FFFFFF",
               "outline": "#000000", "ow": 7, "shadow": 0, "box": False},
 }
-EDITABLE = ("name", "in", "out", "layout", "title", "caps", "segs", "overlay", "music", "src_vol", "fade", "lang", "texts")
+EDITABLE = ("name", "in", "out", "layout", "title", "caps", "segs", "overlay", "music", "src_vol", "fade", "lang", "texts", "zooms")
 TRANS = ("cut", "slide", "zoom", "flash")
 SFX = ("auto", "none", "whoosh", "hit", "ching")
 TEMPLATE_KEYS = ("layout", "title", "caps", "overlay", "music", "src_vol", "fade")
@@ -91,7 +91,7 @@ def new_project():
         "overlay": {"file": "", "on": True, "x": 0.0, "y": 0.0, "w": 1.0},
         "music": {"file": "", "name": "", "vol": 0.25, "on": True},
         "src_vol": 1.0, "fade": False, "outputs": [],
-        "clips": [], "media": [], "minfo": {}, "texts": [], "tl_sig": None,
+        "clips": [], "media": [], "minfo": {}, "texts": [], "zooms": [], "tl_sig": None,
     }
 
 
@@ -269,6 +269,32 @@ def layout_filter(p):
                 int((H - vis) * cy)))
 
 
+def zoom_filter(p, off=0.0):
+    """Zblizenia na wybrany prostokat kadru w zadanym czasie (plynne wejscie i wyjscie)."""
+    D = float(p["out"]) - float(p["in"])
+    zs = []
+    for z in p.get("zooms") or []:
+        w = clamp(z.get("w"), 0.1, 1)
+        s0, e0 = clamp(z.get("s"), 0, D), clamp(z.get("e"), 0, D)
+        if w < 0.995 and e0 - s0 >= 0.1:
+            zs.append((s0, e0, w, clamp(z.get("x"), 0, 1 - w), clamp(z.get("y"), 0, 1 - w), z.get("smooth", True)))
+    if not zs:
+        return None
+    t = "(t+%.3f)" % off
+    wn, xn, yn = [], [], []
+    for s0, e0, w, x, y, smooth in zs:
+        R = min(0.35, (e0 - s0) / 2) if smooth else 0.01
+        r = "clip((%s-%.3f)/%.3f\\,0\\,1)*clip((%.3f-%s)/%.3f\\,0\\,1)" % (t, s0, R, e0, t, R)
+        wn.append("%s*%.4f" % (r, 1 - w))
+        xn.append("%s*%.4f" % (r, x))
+        yn.append("%s*%.4f" % (r, y))
+    WN = "max(0.1\\,1-(%s))" % "+".join(wn)
+    # crop zna tylko rozmiar z pierwszej klatki, wiec szerokosc po skalowaniu liczona jest wprost
+    sw, sh = "2*trunc(%d/(%s)/2)" % (W, WN), "2*trunc(%d/(%s)/2)" % (H, WN)
+    return ("scale=w='%s':h='%s':eval=frame,crop=%d:%d:x='min((%s)*%s\\,%s-%d)':y='min((%s)*%s\\,%s-%d)'" % (
+        sw, sh, W, H, "+".join(xn), sw, sw, W, "+".join(yn), sh, sh, H))
+
+
 def build_cmd(p, out, frame_at=None):
     """Polecenie ffmpeg dla calego klipu albo (frame_at) dla jednej klatki podgladu."""
     a = float(p["in"])
@@ -282,6 +308,10 @@ def build_cmd(p, out, frame_at=None):
     cmd += ["-ss", "%.3f" % start, "-t", "%.3f" % (0.2 if frame_at is not None else D), "-i", p["src"]]
     fc = [layout_filter(p)]
     last, n = "base", 1
+    zf = zoom_filter(p, frame_at or 0.0)
+    if zf:
+        fc.append("[base]%s[bz]" % zf)
+        last = "bz"
     ov = p.get("overlay") or {}
     if ov.get("file") and ov.get("on") and (ASSETS / ov["file"]).is_file():
         cmd += ["-loop", "1", "-i", str(ASSETS / ov["file"])]
@@ -582,14 +612,16 @@ class App:
             cur.append(w)
         if cur:
             segs.append({"s": cur[0]["s"], "e": cur[-1]["e"], "words": cur})
-        texts = []
-        for x in p.get("texts") or []:
-            s0 = self.remap(old, new, old_in + float(x.get("s") or 0))
-            ln = max(0.2, float(x.get("e") or 0) - float(x.get("s") or 0))
-            if s0 is not None:
-                x = dict(x, s=round(s0, 2), e=round(s0 + ln, 2))
-            texts.append(x)
-        return segs, texts
+        def move(items):
+            out = []
+            for x in items or []:
+                s0 = self.remap(old, new, old_in + float(x.get("s") or 0))
+                ln = max(0.2, float(x.get("e") or 0) - float(x.get("s") or 0))
+                if s0 is not None:
+                    x = dict(x, s=round(s0, 2), e=round(s0 + ln, 2))
+                out.append(x)
+            return out
+        return segs, move(p.get("texts")), move(p.get("zooms"))
 
     def timeline(self, p, d):
         cur = self.jobs.get(p["id"])
@@ -637,11 +669,12 @@ class App:
                [{"start": 0.0, "len": info["dur"], "T": 0.0, "xf": False}])
         with self.lock:
             old_src = p["src"]
-            segs, texts = self.remap_all(p, self.cur_layout(p), new, float(p["in"]))
+            segs, texts, zooms = self.remap_all(p, self.cur_layout(p), new, float(p["in"]))
             a = clamp(d.get("in", 0), 0, max(0.0, info["dur"] - 0.2))
             b = clamp(d.get("out", info["dur"]), a + 0.2, info["dur"])
             p.update(src=orig, dur=info["dur"], w=info["w"], h=info["h"], audio=info["audio"], clips=[], tl_sig=None,
                      segs=segs, texts=[dict(x, s=round(x["s"] - a, 2), e=round(x["e"] - a, 2)) for x in texts],
+                     zooms=[dict(x, s=round(x["s"] - a, 2), e=round(x["e"] - a, 2)) for x in zooms],
                      tr=[segs[0]["s"], segs[-1]["e"]] if segs else None)
             p["in"], p["out"] = round(a, 2), round(b, 2)
             p["srv"] += 1
@@ -724,9 +757,9 @@ class App:
             raise
         with self.lock:
             old_src = p["src"]
-            segs, texts = self.remap_all(p, self.cur_layout(p), (clips, plan), float(p["in"]))
+            segs, texts, zooms = self.remap_all(p, self.cur_layout(p), (clips, plan), float(p["in"]))
             p.update(src=str(f), dur=info["dur"], w=info["w"], h=info["h"], audio=True, clips=clips, tl_sig=sig,
-                     segs=segs, texts=texts, tr=[0.0, round(info["dur"], 2)] if segs else None)
+                     segs=segs, texts=texts, zooms=zooms, tr=[0.0, round(info["dur"], 2)] if segs else None)
             p["in"], p["out"] = 0.0, round(info["dur"], 2)
         self.drop_montage(p, old_src)
         return "Montaż gotowy (%.1f s)" % info["dur"]

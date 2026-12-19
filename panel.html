@@ -76,6 +76,8 @@ aside{background:var(--panel);overflow:auto;min-height:0}
 #tl .clip.drop{border-left:4px solid var(--accent)}
 #tl .clip span{position:absolute;left:5px;bottom:3px;font-size:11px;font-weight:600;color:#fff;text-shadow:0 1px 3px #000;white-space:nowrap}
 #txts{position:absolute;inset:0;pointer-events:none}
+#zsel{position:absolute;inset:0;cursor:crosshair;touch-action:none;overflow:hidden}
+#zrect{position:absolute;border:2px solid #0a84ff;border-radius:4px;box-shadow:0 0 0 9999px rgba(0,0,0,.45);pointer-events:none}
 .chips button{padding:5px 10px;border-radius:99px}
 .chips button.on{background:var(--accent);color:#fff}
 .num{width:92px!important;text-align:center;font-variant-numeric:tabular-nums}
@@ -143,6 +145,7 @@ dialog .note{margin:8px 0 16px}
         <div class="txt" id="ttl"></div>
         <div class="txt" id="cap"></div>
         <div id="txts"></div>
+        <div id="zsel" class="hide" title="Przeciągnij, żeby zaznaczyć obszar zbliżenia"><i id="zrect"></i></div>
         <img id="exact" alt="Dokładny podgląd klatki">
         <div class="safe" id="safe"><i style="left:0;right:0;top:0;height:7%"></i><i style="left:0;right:13%;bottom:0;height:19%"></i><i style="right:0;top:36%;bottom:0;width:13%"></i></div>
       </div>
@@ -222,7 +225,7 @@ async function poll(){
   renderList();renderJob();
   $('empty').classList.toggle('hide',!!P);$('center').classList.toggle('hide',!P);$('insp').classList.toggle('hide',!P);
 }
-function openProject(sp){flush();P=structuredClone(sp);undoS=[];redoS=[];lastSnap=snap();selClip=-1;syncUR();pid=P.id;localStorage.kadrPid=pid;api('/api/settings',{last:pid});loadMedia();renderTabs();renderPane();syncTrim();$('exact').style.display='none'}
+function openProject(sp){flush();P=structuredClone(sp);undoS=[];redoS=[];lastSnap=snap();selClip=-1;zEdit=-1;syncZsel();syncUR();pid=P.id;localStorage.kadrPid=pid;api('/api/settings',{last:pid});loadMedia();renderTabs();renderPane();syncTrim();$('exact').style.display='none'}
 function loadMedia(){
   const want=P.src?'/media/src/'+P.id+'?s='+encodeURIComponent(P.src):'';
   if(v.dataset.src!==want){v.dataset.src=want;v.pause();if(want){v.src=want;v.currentTime=P.in||0}else v.removeAttribute('src')}
@@ -287,6 +290,7 @@ document.onkeydown=e=>{if(!P||/INPUT|TEXTAREA|SELECT/.test(e.target.tagName))ret
   if(e.ctrlKey||e.metaKey||e.altKey)return;
   if(e.key==='s'||e.key==='S'){e.preventDefault();split();return}
   if(e.key==='Delete'){e.preventDefault();delClip();return}
+  if(e.key==='Escape'&&zEdit>=0){zEdit=-1;syncZsel();renderPane();return}
   if(e.code==='Space'){e.preventDefault();togglePlay()}else if(e.key==='i'||e.key==='I')$('setin').click();else if(e.key==='o'||e.key==='O')$('setout').click();
   else if(e.key==='ArrowLeft')v.currentTime=Math.max(0,v.currentTime-(e.shiftKey?.1:1));else if(e.key==='ArrowRight')v.currentTime=Math.min(P.dur,v.currentTime+(e.shiftKey?.1:1))};
 
@@ -334,7 +338,7 @@ function drawCam(){const c=$('camcv');if(!c||!v.videoWidth)return;const g=c.getC
   g.strokeStyle='#0a84ff';g.lineWidth=2;g.strokeRect(r.x*c.width,r.y*c.height,r.w*c.width,r.h*c.height)}
 function loop(){
   if(P&&S){if(!v.paused&&v.currentTime>=P.out){v.currentTime=P.in;if(mus.dataset.src)mus.currentTime=0}
-    drawStage();drawText();if(tab==='kadr'&&P.layout.mode==='split')drawCam();
+    drawStage();drawZoom(v.currentTime-P.in);drawText();if(tab==='kadr'&&P.layout.mode==='split')drawCam();
     const[a,b]=view();$('ph').style.left=clamp((v.currentTime-a)/(b-a)*100,0,100)+'%';
     $('time').textContent=fmt(v.currentTime)+' / '+fmt(P.dur)+'   w klipie '+fmt(clamp(v.currentTime-P.in,0,P.out-P.in))}
   requestAnimationFrame(loop)}
@@ -362,6 +366,14 @@ function renderPane(){
     h+=rng(l.mode==='split'?'Powiększenie gry':'Powiększenie','layout.zoom',1,3,.01,x=>(+x).toFixed(2)+'×');
     h+=rng('Przesunięcie w poziomie','layout.x',0,1,.01,pctf)+rng('Przesunięcie w pionie','layout.y',0,1,.01,pctf);
     h+=`<button data-act="resetlay">Przywróć środek</button>`;
+    h+=`<h3>Zbliżenia</h3><p class="note" style="margin:-4px 0 10px">Przybliża wybrany obszar kadru na podany czas, np. okno handlu albo drop. Napisy, tytuł, teksty i nakładka zostają bez zmian.</p>`;
+    (P.zooms||[]).forEach((z,i)=>{
+      h+=`<div class="f row" style="border-top:1px solid var(--line);padding-top:12px"><b class="grow">Zbliżenie ${i+1}</b><button class="${zEdit===i?'pri':''}" data-zedit="${i}">${zEdit===i?'Przeciągnij na podglądzie':'Zaznacz obszar'}</button><button class="quiet red" data-zdel="${i}">Usuń</button></div>`;
+      h+=`<div class="f row"><span class="lbl" style="margin:0">Od</span><input class="num" type="text" data-zt="${i}" data-te="s" value="${fmt(z.s)}" style="width:66px!important"><button data-zset="${i}" data-te="s">Tutaj</button>
+        <span class="lbl" style="margin:0 0 0 6px">Do</span><input class="num" type="text" data-zt="${i}" data-te="e" value="${fmt(z.e)}" style="width:66px!important"><button data-zset="${i}" data-te="e">Tutaj</button></div>`;
+      h+=rng('Wielkość obszaru (mniej = bliżej)','zooms.'+i+'.w',.1,.99,.01,pctf);
+      h+=`<label class="check f"><input type="checkbox" data-k="zooms.${i}.smooth" ${z.smooth!==false?'checked':''}> Płynne wejście i wyjście</label>`});
+    h+=`<button data-act="addzoom" ${P.src?'':'disabled'}>Dodaj zbliżenie w miejscu suwaka</button>`;
   }else if(tab==='montaz'){const {cl,virt}=tlClips(),pl=planTl(cl),i=clamp(selClip<0?clipAt(v.currentTime):selClip,0,cl.length-1),c=cl[i],tr=c.tr||NOTR;
     const o2=(arr,cur)=>arr.map(([k,n])=>`<option value="${k}" ${k===cur?'selected':''}>${n}</option>`).join(''),dis=busy()?'disabled':'';
     h+=`<h3>Montaż</h3><p class="note" style="margin:-4px 0 10px">Pasek z miniaturkami pod osią to kawałki klipu. Kliknij kawałek, żeby go wybrać, przeciągnij, żeby zmienić kolejność. Skróty: S dzieli w miejscu suwaka, Delete usuwa kawałek, Ctrl+Z cofa, Ctrl+Y ponawia.</p>`;
@@ -454,6 +466,7 @@ $('pane').onchange=async e=>{const el=e.target;
   else if(el.id==='outdir'){await api('/api/settings',{out_dir:el.value.trim()});poll()}
   else if(el.id==='model')api('/api/settings',{model:el.value});
   else if(el.dataset.ce){editClip(el.dataset.ce,el.type==='checkbox'?el.checked:el.value)}
+  else if(el.dataset.zt!==undefined){const t=parseT(el.value),z=P.zooms[+el.dataset.zt];if(t!=null&&z){z[el.dataset.te]=+t.toFixed(2);if(z.e<z.s+.2)z.e=+(z.s+.2).toFixed(2);touch(['zooms'])}renderPane()}
   else if(el.dataset.tx!==undefined){const t=parseT(el.value),x=P.texts[+el.dataset.tx];if(t!=null&&x){x[el.dataset.te]=+t.toFixed(2);if(x.e<x.s+.2)x.e=+(x.s+.2).toFixed(2);touch(['texts'])}renderPane()}
   else if(['addskip','addtr','addsfx'].includes(el.id)){localStorage[{addskip:'kadrAddSkip',addtr:'kadrAddTr',addsfx:'kadrAddSfx'}[el.id]]=el.value}
   else if(el.dataset.act==='hitoggle'){P.caps.hi=el.checked?'#FFE600':'';touch(['caps']);renderPane()}};
@@ -463,6 +476,9 @@ $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b
   if(d.style){const tbl=d.style==='caps'?S.cap_styles:S.title_styles,st=tbl[d.val],o=P[d.style];o.style=d.val;o.size=st.size;o.upper=st.upper;o.color=st.color;
     if(d.style==='caps'){o.words=st.words;o.hi=st.hi}P._seq=(P._seq||0)+1;touch([d.style]);renderPane();return}
   if(d.cspeed){editClip('speed',+d.cspeed);return}
+  if(d.zedit!==undefined){zEdit=zEdit===+d.zedit?-1:+d.zedit;v.pause();syncZsel();renderPane();return}
+  if(d.zdel!==undefined){P.zooms.splice(+d.zdel,1);zEdit=-1;syncZsel();touch(['zooms']);renderPane();return}
+  if(d.zset!==undefined){const z=P.zooms[+d.zset];if(z){z[d.te]=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);if(z.e<z.s+.2)z.e=+(z.s+.2).toFixed(2);touch(['zooms']);renderPane()}return}
   if(d.txset!==undefined){const x=P.texts[+d.txset];if(x){x[d.te]=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);if(x.e<x.s+.2)x.e=+(x.s+.2).toFixed(2);touch(['texts']);renderPane()}return}
   if(d.txdel!==undefined){P.texts.splice(+d.txdel,1);touch(['texts']);renderPane();return}
   if(d.delseg!==undefined){P.segs.splice(+d.delseg,1);P._seq=(P._seq||0)+1;touch(['segs']);renderPane();return}
@@ -477,6 +493,7 @@ $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b
   else if(a==='openout')api('/api/open',{});
   else if(a==='split')split();else if(a==='delclip')delClip();else if(a==='addfiles')$('fmedia').click();
   else if(a==='cin'||a==='cout')clipHere(a==='cin'?'in':'out');
+  else if(a==='addzoom'){P.zooms=P.zooms||[];const r=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);P.zooms.push({s:r,e:+Math.min(r+2,P.out-P.in).toFixed(2),x:.25,y:.3,w:.5,smooth:true});zEdit=P.zooms.length-1;v.pause();touch(['zooms']);syncZsel();renderPane()}
   else if(a==='addtext'){P.texts=P.texts||[];const r=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);P.texts.push({text:'TEKST',s:r,e:+Math.min(r+2,P.out-P.in).toFixed(2),y:.3,size:90,style:'bold',color:'#FFFFFF',upper:true});touch(['texts']);renderPane()}
   else if(a==='pickov')$('foverlay').click();else if(a==='pickmu')$('fmusic').click();
   else if(a==='ovfull'){Object.assign(P.overlay,{x:0,y:0,w:1});touch(['overlay']);renderPane()}
@@ -505,9 +522,9 @@ $('fvideo').onchange=e=>{if(e.target.files[0])upload('video',e.target.files[0]);
 const NOTR={type:'cut',dur:.35,sfx:'auto',vol:.8};
 const TRN_OPTS=[['cut','Zwykłe cięcie'],['slide','Wjazd z boku'],['zoom','Zoom'],['flash','Błysk']],TRN={slide:'wjazd',zoom:'zoom',flash:'błysk'};
 const SFX_OPTS=[['auto','Dopasowany'],['whoosh','Whoosh'],['hit','Uderzenie basu'],['ching','Ka-ching'],['none','Bez dźwięku']];
-const HK=['in','out','layout','title','caps','overlay','music','src_vol','fade','texts','clips'];
+const HK=['in','out','layout','title','caps','overlay','music','src_vol','fade','texts','zooms','clips'];
 const rid=()=>Math.random().toString(36).slice(2,10);
-let selClip=-1,undoS=[],redoS=[],lastSnap='',tlKey='',dragI=-1;
+let selClip=-1,undoS=[],redoS=[],lastSnap='',tlKey='',dragI=-1,zEdit=-1;const zc=document.createElement('canvas');zc.width=540;zc.height=960;
 function snap(){return P?JSON.stringify(HK.map(k=>P[k]??null)):''}
 function record(){if(!P)return;const s=snap();if(s!==lastSnap){if(lastSnap){undoS.push(lastSnap);if(undoS.length>80)undoS.shift()}redoS=[];lastSnap=s;syncUR()}}
 function syncUR(){$('bundo').disabled=!undoS.length;$('bredo').disabled=!redoS.length}
@@ -568,6 +585,19 @@ $('fmedia').onchange=async e=>{const fs=[...e.target.files];e.target.value='';if
       if(r.error){toast(r.error);continue}n.push({id:rid(),file:r.file,name:r.name,in:+Math.min(skip,Math.max(0,r.dur-.5)).toFixed(3),out:+(+r.dur).toFixed(3),speed:1,vol:1,mute:false,tr:{...tr}})}
     catch(err){toast('Nie udało się wczytać '+f.name)}}
   if(n.length>before){selClip=n.length-1;sendTl(n)}};
+// zblizenia: ta sama logika co zoom_filter w app.py
+function zoomAt(rel){let wn=0,xn=0,yn=0;const D=P.out-P.in;for(const z of P.zooms||[]){const w=clamp(+z.w,.1,1),s0=clamp(+z.s,0,D),e0=clamp(+z.e,0,D);if(w>=.995||e0-s0<.1)continue;
+    const R=z.smooth!==false?Math.min(.35,(e0-s0)/2):.01,r=clamp((rel-s0)/R,0,1)*clamp((e0-rel)/R,0,1);wn+=r*(1-w);xn+=r*clamp(+z.x,0,1-w);yn+=r*clamp(+z.y,0,1-w)}
+  return[Math.max(.1,1-wn),xn,yn]}
+function drawZoom(rel){if(zEdit>=0)return;const[wn,xn,yn]=zoomAt(rel);if(wn>=.999)return;const g=zc.getContext('2d');g.drawImage(cv,0,0);
+  cx.filter='none';cx.drawImage(zc,xn*cv.width,yn*cv.height,wn*cv.width,wn*cv.height,0,0,cv.width,cv.height)}
+function syncZsel(){const box=$('zsel'),z=P&&P.zooms&&P.zooms[zEdit];if(!z){box.classList.add('hide');return}box.classList.remove('hide');
+  const w=clamp(+z.w,.1,1),r=$('zrect');r.style.left=clamp(+z.x,0,1-w)*100+'%';r.style.top=clamp(+z.y,0,1-w)*100+'%';r.style.width=r.style.height=w*100+'%'}
+(function(){const box=$('zsel');let st=null;const at=e=>{const r=box.getBoundingClientRect();return[clamp((e.clientX-r.left)/r.width,0,1),clamp((e.clientY-r.top)/r.height,0,1)]};
+  box.onpointerdown=e=>{if(zEdit<0)return;st=at(e);box.setPointerCapture(e.pointerId)};
+  box.onpointermove=e=>{if(!st)return;const z=P.zooms[zEdit];if(!z)return;const[x,y]=at(e),w=clamp(Math.max(Math.abs(x-st[0]),Math.abs(y-st[1])),.1,1);
+    z.w=+w.toFixed(3);z.x=+clamp(x<st[0]?st[0]-w:st[0],0,1-w).toFixed(3);z.y=+clamp(y<st[1]?st[1]-w:st[1],0,1-w).toFixed(3);syncZsel()};
+  box.onpointerup=box.onpointercancel=()=>{if(!st)return;st=null;touch(['zooms']);zEdit=-1;syncZsel();renderPane();toast('Zapisano obszar zbliżenia')}})();
 $('bsplit').onclick=split;$('bdel').onclick=delClip;$('bundo').onclick=undo;$('bredo').onclick=redo;
 $('foverlay').onchange=async e=>{if(e.target.files[0]){await flush();upload('overlay',e.target.files[0])}e.target.value=''};
 $('fmusic').onchange=async e=>{if(e.target.files[0]){await flush();upload('music',e.target.files[0])}e.target.value=''};
