@@ -229,8 +229,9 @@ def probe(path):
             "vcodec": v.get("codec_name", "")}
 
 
-def layout_filter(p):
-    """Zwraca lancuch filtrow [0:v] -> [base] dla wybranego ukladu kadru."""
+def layout_filter(p, k=1):
+    """Zwraca lancuch filtrow [0:v] -> [base] dla wybranego ukladu kadru (k=2: w podwojnej rozdzielczosci pod zblizenia)."""
+    W, H = globals()["W"] * k, globals()["H"] * k
     lay = p["layout"]
     w, h = p["w"], p["h"]
     z = clamp(lay.get("zoom"), 1, 3)
@@ -291,7 +292,7 @@ def zoom_filter(p, off=0.0):
     WN = "max(0.1\\,1-(%s))" % "+".join(wn)
     # crop zna tylko rozmiar z pierwszej klatki, wiec szerokosc po skalowaniu liczona jest wprost
     sw, sh = "2*trunc(%d/(%s)/2)" % (W, WN), "2*trunc(%d/(%s)/2)" % (H, WN)
-    return ("scale=w='%s':h='%s':eval=frame,crop=%d:%d:x='min((%s)*%s\\,%s-%d)':y='min((%s)*%s\\,%s-%d)'" % (
+    return ("scale=w='%s':h='%s':eval=frame:flags=lanczos,crop=%d:%d:x='min((%s)*%s\\,%s-%d)':y='min((%s)*%s\\,%s-%d)'" % (
         sw, sh, W, H, "+".join(xn), sw, sw, W, "+".join(yn), sh, sh, H))
 
 
@@ -306,9 +307,9 @@ def build_cmd(p, out, frame_at=None):
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
     start = a + (frame_at or 0)
     cmd += ["-ss", "%.3f" % start, "-t", "%.3f" % (0.2 if frame_at is not None else D), "-i", p["src"]]
-    fc = [layout_filter(p)]
-    last, n = "base", 1
     zf = zoom_filter(p, frame_at or 0.0)
+    fc = [layout_filter(p, 2 if zf else 1)]   # przy zblizeniach kadr liczony w 2160x3840, zeby nie tracic szczegolow zrodla
+    last, n = "base", 1
     if zf:
         fc.append("[base]%s[bz]" % zf)
         last = "bz"
