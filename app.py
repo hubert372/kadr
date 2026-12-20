@@ -476,7 +476,7 @@ class App:
                      clips=[], media=[], minfo={}, tl_sig=None)
             if name:
                 p["name"] = name[:120]
-            p["in"], p["out"] = 0.0, round(min(30.0, info["dur"]), 2)
+            p["in"], p["out"] = 0.0, round(info["dur"], 2)   # caly wczytany film, przycinanie recznie
 
     def download(self, p, prog):
         try:

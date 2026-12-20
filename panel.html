@@ -178,8 +178,7 @@ dialog .note{margin:8px 0 16px}
         <button id="setout">Ustaw tutaj</button>
         <span class="grow"></span>
         <span class="lbl" style="margin:0">Długość</span>
-        <span class="chips row" id="lens"></span>
-        <input class="num" type="text" id="tlen" style="width:70px!important" title="Długość w sekundach">
+        <span id="tlen" class="lbl" style="margin:0;font-variant-numeric:tabular-nums"></span>
       </div>
       <div class="row" id="job"><span id="jobt"></span><div class="pb"><i id="jobp"></i></div><button id="jobx">Przerwij</button></div>
     </div>
@@ -263,16 +262,13 @@ function syncTrim(){
   if(!P)return;const[a,b]=view(),pc=t=>clamp((t-a)/(b-a)*100,0,100)+'%';
   $('hin').style.left=pc(P.in);$('hout').style.left=pc(P.out);$('sel').style.left=pc(P.in);$('sel').style.width=clamp((P.out-P.in)/(b-a)*100,0,100)+'%';
   if(document.activeElement!==$('tin'))$('tin').value=fmt(P.in);if(document.activeElement!==$('tout'))$('tout').value=fmt(P.out);
-  const L=P.out-P.in;if(document.activeElement!==$('tlen'))$('tlen').value=L.toFixed(1)+' s';
-  $('lens').innerHTML=[15,30,45,60].map(n=>`<button data-len="${n}" class="${Math.abs(L-n)<.05?'on':''}">${n} s</button>`).join('');
+  const L=P.out-P.in;$('tlen').textContent=L.toFixed(1)+' s';
   renderTl();
 }
 function setTrim(a,b,keep){if(!P)return;a=clamp(a,0,Math.max(0,P.dur-.2));b=clamp(b,a+.2,P.dur);P.in=+a.toFixed(2);P.out=+b.toFixed(2);touch(['in','out']);syncTrim();
   if(!keep&&(v.currentTime<P.in||v.currentTime>P.out))v.currentTime=P.in;$('exact').style.display='none';if(tab==='napisy')renderPane()}
-$('lens').onclick=e=>{const n=+e.target.dataset.len;if(n)setTrim(P.in,P.in+n)};
 $('tin').onchange=e=>{const t=parseT(e.target.value);if(t!=null)setTrim(t,Math.max(P.out,t+.2));syncTrim()};
 $('tout').onchange=e=>{const t=parseT(e.target.value);if(t!=null)setTrim(Math.min(P.in,t-.2),t);syncTrim()};
-$('tlen').onchange=e=>{const t=parseFloat(String(e.target.value).replace(',','.'));if(t>0)setTrim(P.in,P.in+t);syncTrim()};
 $('setin').onclick=()=>setTrim(v.currentTime,Math.max(P.out,v.currentTime+.2),true);
 $('setout').onclick=()=>setTrim(Math.min(P.in,v.currentTime-.2),v.currentTime,true);
 $('zoomt').onchange=e=>{zoomed=e.target.checked;syncTrim()};
