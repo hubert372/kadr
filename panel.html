@@ -76,6 +76,7 @@ aside{background:var(--panel);overflow:auto;min-height:0}
 #tl .clip.drop{border-left:4px solid var(--accent)}
 #tl .clip span{position:absolute;left:5px;bottom:3px;font-size:11px;font-weight:600;color:#fff;text-shadow:0 1px 3px #000;white-space:nowrap}
 #txts{position:absolute;inset:0;pointer-events:none}
+#imgs{position:absolute;inset:0;pointer-events:none}#imgs img{position:absolute;pointer-events:auto;cursor:move;user-select:none;-webkit-user-drag:none}
 #zsel{position:absolute;inset:0;cursor:crosshair;touch-action:none;overflow:hidden}
 #zrect{position:absolute;border:2px solid #0a84ff;border-radius:4px;box-shadow:0 0 0 9999px rgba(0,0,0,.45);pointer-events:none}
 .chips button{padding:5px 10px;border-radius:99px}
@@ -144,6 +145,7 @@ dialog .note{margin:8px 0 16px}
         <img id="ovimg" alt="">
         <div class="txt" id="ttl"></div>
         <div class="txt" id="cap"></div>
+        <div id="imgs"></div>
         <div id="txts"></div>
         <div id="zsel" class="hide" title="Przeciągnij, żeby zaznaczyć obszar zbliżenia"><i id="zrect"></i></div>
         <img id="exact" alt="Dokładny podgląd klatki">
@@ -187,6 +189,7 @@ dialog .note{margin:8px 0 16px}
 <video id="v" playsinline preload="auto" style="display:none"></video>
 <audio id="mus" loop preload="auto"></audio>
 <input type="file" id="fvideo" class="hide" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
+<input type="file" id="fimage" class="hide" accept=".png,.webp,.jpg,.jpeg">
 <input type="file" id="fmedia" class="hide" multiple accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
 <input type="file" id="foverlay" class="hide" accept=".png,.webp,.jpg,.jpeg">
 <input type="file" id="fmusic" class="hide" accept=".mp3,.wav,.m4a,.ogg,.aac,.flac">
@@ -329,7 +332,7 @@ function drawText(){
         key=gi+'|'+ai+'|'+[c.style,c.size,c.y,c.color,c.hi,c.upper,c.punct].join('|');
         html=g.map((w,i)=>{const tx=esc(capText(w.t,c));return (i===ai||(c.hi&&g.length===1))?`<span style="color:${c.hi}">${tx}</span>`:tx}).join(' ');break}}}
   if(key!==lastCap){lastCap=key;cap.style.display=key?'':'none';if(key){textCss(cap,cs,c.size,c.color||cs.color,c.y,cs.box);cap.innerHTML=wrapBox(cap,html)}}
-  drawTexts(rel);
+  drawTexts(rel);drawImages(rel);
   const o=P.overlay,im=$('ovimg');if(o.file&&o.on){im.style.display='block';im.style.left=o.x*100+'%';im.style.top=o.y*100+'%';im.style.width=o.w*100+'%'}else im.style.display='none';
 }
 function drawCam(){const c=$('camcv');if(!c||!v.videoWidth)return;const g=c.getContext('2d');c.width=320;c.height=Math.round(320*v.videoHeight/v.videoWidth);
@@ -430,6 +433,13 @@ function renderPane(){
     if(o.file){h+=chk('Pokaż nakładkę przez cały klip','overlay.on')+rng('Szerokość','overlay.w',.05,1.5,.005,pctf)+rng('Od lewej','overlay.x',-.5,1,.005,pctf)+rng('Od góry','overlay.y',-.5,1,.005,pctf);
       h+=`<div class="row f"><button data-act="ovfull">Na cały kadr</button><button data-act="pickov">Zmień plik</button><button class="quiet red" data-act="clearov">Usuń</button></div>`}
     else h+=`<div class="f"><button data-act="pickov">Wybierz plik PNG</button><p class="note">Np. nakładka wymagana przez kampanię. Przezroczystość PNG jest zachowana.</p></div>`;
+    h+=`<h3>Obrazki w wybranym momencie</h3><p class="note" style="margin:-4px 0 10px">Np. jak wygląda Divine Orb albo drop. Obrazek przeciągniesz myszą na podglądzie.</p>`;
+    (P.images||[]).forEach((x,i)=>{const k='images.'+i+'.';
+      h+=`<div class="f row" style="border-top:1px solid var(--line);padding-top:12px"><img src="/media/asset/${esc(x.file)}" alt="" style="width:40px;height:40px;object-fit:contain;border-radius:6px;background:var(--fill)"><b class="grow">${esc(x.name||'Obrazek '+(i+1))}</b><button class="quiet red" data-imdel="${i}">Usuń</button></div>`;
+      h+=`<div class="f row"><span class="lbl" style="margin:0">Od</span><input class="num" type="text" data-it="${i}" data-te="s" value="${fmt(x.s)}" style="width:66px!important"><button data-imset="${i}" data-te="s">Tutaj</button>
+        <span class="lbl" style="margin:0 0 0 6px">Do</span><input class="num" type="text" data-it="${i}" data-te="e" value="${fmt(x.e)}" style="width:66px!important"><button data-imset="${i}" data-te="e">Tutaj</button></div>`;
+      h+=rng('Szerokość',k+'w',.05,1,.005,pctf)+rng('Od lewej',k+'x',-.3,1,.005,pctf)+rng('Od góry',k+'y',-.3,1,.005,pctf)+chk('Płynne pojawienie się',k+'fade')});
+    h+=`<button data-act="addimg" ${P.src?'':'disabled'}>Dodaj obrazek w miejscu suwaka</button>`;
     h+=`<h3>Dźwięk</h3>`+rng('Głośność filmu','src_vol',0,2,.01,pctf);
     if(m.file){h+=`<p class="note" style="margin:0 0 8px">Muzyka: ${esc(m.name||m.file)}</p>`+chk('Podłóż muzykę','music.on')+rng('Głośność muzyki','music.vol',0,1.5,.01,pctf);
       h+=`<div class="row f"><button data-act="pickmu">Zmień plik</button><button class="quiet red" data-act="clearmu">Usuń</button></div>`}
@@ -466,6 +476,7 @@ $('pane').onchange=async e=>{const el=e.target;
   else if(el.id==='outdir'){await api('/api/settings',{out_dir:el.value.trim()});poll()}
   else if(el.id==='model')api('/api/settings',{model:el.value});
   else if(el.dataset.ce){editClip(el.dataset.ce,el.type==='checkbox'?el.checked:el.value)}
+  else if(el.dataset.it!==undefined){const t=parseT(el.value),x=P.images[+el.dataset.it];if(t!=null&&x){x[el.dataset.te]=+t.toFixed(2);if(x.e<x.s+.2)x.e=+(x.s+.2).toFixed(2);touch(['images'])}renderPane()}
   else if(el.dataset.zt!==undefined){const t=parseT(el.value),z=P.zooms[+el.dataset.zt];if(t!=null&&z){z[el.dataset.te]=+t.toFixed(2);if(z.e<z.s+.2)z.e=+(z.s+.2).toFixed(2);touch(['zooms'])}renderPane()}
   else if(el.dataset.tx!==undefined){const t=parseT(el.value),x=P.texts[+el.dataset.tx];if(t!=null&&x){x[el.dataset.te]=+t.toFixed(2);if(x.e<x.s+.2)x.e=+(x.s+.2).toFixed(2);touch(['texts'])}renderPane()}
   else if(['addskip','addtr','addsfx'].includes(el.id)){localStorage[{addskip:'kadrAddSkip',addtr:'kadrAddTr',addsfx:'kadrAddSfx'}[el.id]]=el.value}
@@ -476,6 +487,8 @@ $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b
   if(d.style){const tbl=d.style==='caps'?S.cap_styles:S.title_styles,st=tbl[d.val],o=P[d.style];o.style=d.val;o.size=st.size;o.upper=st.upper;o.color=st.color;
     if(d.style==='caps'){o.words=st.words;o.hi=st.hi}P._seq=(P._seq||0)+1;touch([d.style]);renderPane();return}
   if(d.cspeed){editClip('speed',+d.cspeed);return}
+  if(d.imdel!==undefined){P.images.splice(+d.imdel,1);touch(['images']);renderPane();return}
+  if(d.imset!==undefined){const x=P.images[+d.imset];if(x){x[d.te]=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);if(x.e<x.s+.2)x.e=+(x.s+.2).toFixed(2);touch(['images']);renderPane()}return}
   if(d.zedit!==undefined){zEdit=zEdit===+d.zedit?-1:+d.zedit;v.pause();syncZsel();renderPane();return}
   if(d.zdel!==undefined){P.zooms.splice(+d.zdel,1);zEdit=-1;syncZsel();touch(['zooms']);renderPane();return}
   if(d.zset!==undefined){const z=P.zooms[+d.zset];if(z){z[d.te]=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);if(z.e<z.s+.2)z.e=+(z.s+.2).toFixed(2);touch(['zooms']);renderPane()}return}
@@ -493,6 +506,7 @@ $('pane').onclick=async e=>{const b=e.target.closest('button,[data-seek]');if(!b
   else if(a==='openout')api('/api/open',{});
   else if(a==='split')split();else if(a==='delclip')delClip();else if(a==='addfiles')$('fmedia').click();
   else if(a==='cin'||a==='cout')clipHere(a==='cin'?'in':'out');
+  else if(a==='addimg')$('fimage').click();
   else if(a==='addzoom'){P.zooms=P.zooms||[];const r=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);P.zooms.push({s:r,e:+Math.min(r+2,P.out-P.in).toFixed(2),x:.25,y:.3,w:.5,smooth:true});zEdit=P.zooms.length-1;v.pause();touch(['zooms']);syncZsel();renderPane()}
   else if(a==='addtext'){P.texts=P.texts||[];const r=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);P.texts.push({text:'TEKST',s:r,e:+Math.min(r+2,P.out-P.in).toFixed(2),y:.3,size:90,style:'bold',color:'#FFFFFF',upper:true});touch(['texts']);renderPane()}
   else if(a==='pickov')$('foverlay').click();else if(a==='pickmu')$('fmusic').click();
@@ -522,7 +536,7 @@ $('fvideo').onchange=e=>{if(e.target.files[0])upload('video',e.target.files[0]);
 const NOTR={type:'cut',dur:.35,sfx:'auto',vol:.8};
 const TRN_OPTS=[['cut','Zwykłe cięcie'],['slide','Wjazd z boku'],['zoom','Zoom'],['flash','Błysk']],TRN={slide:'wjazd',zoom:'zoom',flash:'błysk'};
 const SFX_OPTS=[['auto','Dopasowany'],['whoosh','Whoosh'],['hit','Uderzenie basu'],['ching','Ka-ching'],['none','Bez dźwięku']];
-const HK=['in','out','layout','title','caps','overlay','music','src_vol','fade','texts','zooms','clips'];
+const HK=['in','out','layout','title','caps','overlay','music','src_vol','fade','texts','zooms','images','clips'];
 const rid=()=>Math.random().toString(36).slice(2,10);
 let selClip=-1,undoS=[],redoS=[],lastSnap='',tlKey='',dragI=-1,zEdit=-1;const zc=document.createElement('canvas');zc.width=540;zc.height=960;
 function snap(){return P?JSON.stringify(HK.map(k=>P[k]??null)):''}
@@ -598,6 +612,19 @@ function syncZsel(){const box=$('zsel'),z=P&&P.zooms&&P.zooms[zEdit];if(!z){box.
   box.onpointermove=e=>{if(!st)return;const z=P.zooms[zEdit];if(!z)return;const[x,y]=at(e),w=clamp(Math.max(Math.abs(x-st[0]),Math.abs(y-st[1])),.1,1);
     z.w=+w.toFixed(3);z.x=+clamp(x<st[0]?st[0]-w:st[0],0,1-w).toFixed(3);z.y=+clamp(y<st[1]?st[1]-w:st[1],0,1-w).toFixed(3);syncZsel()};
   box.onpointerup=box.onpointercancel=()=>{if(!st)return;st=null;touch(['zooms']);zEdit=-1;syncZsel();renderPane();toast('Zapisano obszar zbliżenia')}})();
+// obrazki w wybranym czasie
+function drawImages(rel){const box=$('imgs'),vis=(P.images||[]).map((x,i)=>[x,i]).filter(([x])=>x.file&&rel>=x.s&&rel<x.e),key=JSON.stringify(vis.map(([x,i])=>[i,x.file]));
+  if(box.dataset.k!==key){box.dataset.k=key;box.innerHTML=vis.map(([x,i])=>`<img data-ii="${i}" src="/media/asset/${esc(x.file)}" alt="" draggable="false">`).join('')}
+  [...box.children].forEach(el=>{const x=P.images[+el.dataset.ii];if(!x)return;el.style.left=x.x*100+'%';el.style.top=x.y*100+'%';el.style.width=x.w*100+'%'})}
+(function(){const box=$('imgs');let dr=null;
+  box.onpointerdown=e=>{const el=e.target.closest('img');if(!el)return;const x=P.images[+el.dataset.ii],r=$('stage').getBoundingClientRect();if(!x)return;e.preventDefault();
+    dr={x,r,sx:e.clientX,sy:e.clientY,ox:x.x,oy:x.y};el.setPointerCapture(e.pointerId)};
+  box.onpointermove=e=>{if(!dr)return;dr.x.x=+clamp(dr.ox+(e.clientX-dr.sx)/dr.r.width,-.3,1).toFixed(3);dr.x.y=+clamp(dr.oy+(e.clientY-dr.sy)/dr.r.height,-.3,1).toFixed(3)};
+  box.onpointerup=box.onpointercancel=()=>{if(!dr)return;dr=null;touch(['images']);renderPane()}})();
+$('fimage').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f||!P)return;toast('Wczytuję obrazek…');
+  try{const r=await(await fetch('/api/upload?'+new URLSearchParams({kind:'image',name:f.name,id:P.id}),{method:'POST',body:f})).json();if(r.error){toast(r.error);return}
+    P.images=P.images||[];const t=+clamp(v.currentTime-P.in,0,P.out-P.in).toFixed(2);P.images.push({file:r.file,name:r.name,s:t,e:+Math.min(t+2,P.out-P.in).toFixed(2),x:.3,y:.25,w:.4,fade:true});
+    touch(['images']);renderPane();toast('Dodano obrazek. Przeciągnij go na podglądzie.')}catch(err){toast('Nie udało się wczytać obrazka')}};
 $('bsplit').onclick=split;$('bdel').onclick=delClip;$('bundo').onclick=undo;$('bredo').onclick=redo;
 $('foverlay').onchange=async e=>{if(e.target.files[0]){await flush();upload('overlay',e.target.files[0])}e.target.value=''};
 $('fmusic').onchange=async e=>{if(e.target.files[0]){await flush();upload('music',e.target.files[0])}e.target.value=''};

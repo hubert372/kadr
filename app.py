@@ -55,7 +55,7 @@ TITLE_STYLES = {
     "clean": {"name": "Czysty", "font": "Poppins ExtraBold", "size": 70, "upper": False, "color": "#FFFFFF",
               "outline": "#000000", "ow": 7, "shadow": 0, "box": False},
 }
-EDITABLE = ("name", "in", "out", "layout", "title", "caps", "segs", "overlay", "music", "src_vol", "fade", "lang", "texts", "zooms")
+EDITABLE = ("name", "in", "out", "layout", "title", "caps", "segs", "overlay", "music", "src_vol", "fade", "lang", "texts", "zooms", "images")
 TRANS = ("cut", "slide", "zoom", "flash")
 SFX = ("auto", "none", "whoosh", "hit", "ching")
 TEMPLATE_KEYS = ("layout", "title", "caps", "overlay", "music", "src_vol", "fade")
@@ -91,7 +91,7 @@ def new_project():
         "overlay": {"file": "", "on": True, "x": 0.0, "y": 0.0, "w": 1.0},
         "music": {"file": "", "name": "", "vol": 0.25, "on": True},
         "src_vol": 1.0, "fade": False, "outputs": [],
-        "clips": [], "media": [], "minfo": {}, "texts": [], "zooms": [], "tl_sig": None,
+        "clips": [], "media": [], "minfo": {}, "texts": [], "zooms": [], "images": [], "tl_sig": None,
     }
 
 
@@ -320,6 +320,20 @@ def build_cmd(p, out, frame_at=None):
             n, even(clamp(ov.get("w"), 0.02, 2) * W), last, int(clamp(ov.get("x"), -1, 1) * W),
             int(clamp(ov.get("y"), -1, 1) * H)))
         last, n = "v1", n + 1
+    off = frame_at or 0.0
+    for i, im in enumerate(p.get("images") or []):   # obrazki w wybranym czasie, np. wyglad dropu
+        f = ASSETS / str(im.get("file") or "")
+        s0, e0 = clamp(im.get("s"), 0, D) - off, clamp(im.get("e"), 0, D) - off
+        if not im.get("file") or not f.is_file() or e0 - s0 < 0.05 or e0 <= 0:
+            continue
+        cmd += ["-loop", "1", "-t", "%.3f" % (0.2 if frame_at is not None else D), "-i", str(f)]
+        fd = min(0.2, (e0 - s0) / 2)
+        fade = ",fade=t=in:st=%.3f:d=%.3f:alpha=1,fade=t=out:st=%.3f:d=%.3f:alpha=1" % (s0, fd, e0 - fd, fd) \
+            if im.get("fade", True) and frame_at is None else ""
+        fc.append("[%d:v]scale=%d:-2,format=rgba%s[im%d];[%s][im%d]overlay=%d:%d:enable='between(t\\,%.3f\\,%.3f)'[vi%d]" % (
+            n, even(clamp(im.get("w"), 0.03, 1.5) * W), fade, i, last, i, int(clamp(im.get("x"), -1, 1) * W),
+            int(clamp(im.get("y"), -1, 1) * H), s0, e0, i))
+        last, n = "vi%d" % i, n + 1
     tail = "subtitles=%s:fontsdir=%s,fps=30,format=yuv420p,setsar=1" % (rel(ass), rel(BASE / "fonts"))
     if frame_at is not None:
         fc.append("[%s]%s[v]" % (last, tail))
@@ -622,7 +636,7 @@ class App:
                     x = dict(x, s=round(s0, 2), e=round(s0 + ln, 2))
                 out.append(x)
             return out
-        return segs, move(p.get("texts")), move(p.get("zooms"))
+        return segs, move(p.get("texts")), move(p.get("zooms")), move(p.get("images"))
 
     def timeline(self, p, d):
         cur = self.jobs.get(p["id"])
@@ -670,12 +684,13 @@ class App:
                [{"start": 0.0, "len": info["dur"], "T": 0.0, "xf": False}])
         with self.lock:
             old_src = p["src"]
-            segs, texts, zooms = self.remap_all(p, self.cur_layout(p), new, float(p["in"]))
+            segs, texts, zooms, images = self.remap_all(p, self.cur_layout(p), new, float(p["in"]))
             a = clamp(d.get("in", 0), 0, max(0.0, info["dur"] - 0.2))
             b = clamp(d.get("out", info["dur"]), a + 0.2, info["dur"])
             p.update(src=orig, dur=info["dur"], w=info["w"], h=info["h"], audio=info["audio"], clips=[], tl_sig=None,
                      segs=segs, texts=[dict(x, s=round(x["s"] - a, 2), e=round(x["e"] - a, 2)) for x in texts],
                      zooms=[dict(x, s=round(x["s"] - a, 2), e=round(x["e"] - a, 2)) for x in zooms],
+                     images=[dict(x, s=round(x["s"] - a, 2), e=round(x["e"] - a, 2)) for x in images],
                      tr=[segs[0]["s"], segs[-1]["e"]] if segs else None)
             p["in"], p["out"] = round(a, 2), round(b, 2)
             p["srv"] += 1
@@ -758,9 +773,9 @@ class App:
             raise
         with self.lock:
             old_src = p["src"]
-            segs, texts, zooms = self.remap_all(p, self.cur_layout(p), (clips, plan), float(p["in"]))
+            segs, texts, zooms, images = self.remap_all(p, self.cur_layout(p), (clips, plan), float(p["in"]))
             p.update(src=str(f), dur=info["dur"], w=info["w"], h=info["h"], audio=True, clips=clips, tl_sig=sig,
-                     segs=segs, texts=texts, zooms=zooms, tr=[0.0, round(info["dur"], 2)] if segs else None)
+                     segs=segs, texts=texts, zooms=zooms, images=images, tr=[0.0, round(info["dur"], 2)] if segs else None)
             p["in"], p["out"] = 0.0, round(info["dur"], 2)
         self.drop_montage(p, old_src)
         return "Montaż gotowy (%.1f s)" % info["dur"]
@@ -983,6 +998,7 @@ class App:
         ok = {"overlay": (".png", ".webp", ".jpg", ".jpeg"), "music": (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"),
               "video": (".mp4", ".mov", ".mkv", ".webm", ".ts", ".avi", ".m4v")}
         ok["media"] = ok["video"]
+        ok["image"] = ok["overlay"]
         if kind not in ok or ext not in ok[kind]:
             return {"error": "Ten typ pliku nie jest obsługiwany: " + ext}
         if kind == "media":
@@ -1009,6 +1025,8 @@ class App:
                 left -= len(chunk)
         if kind == "media":
             return self.add_media(p, dst, name)
+        if kind == "image":
+            return {"ok": True, "file": dst.name, "name": Path(name).stem[:60]}
         with self.lock:
             if kind == "video":
                 self.projects.insert(0, p)
